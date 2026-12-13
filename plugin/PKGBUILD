@@ -1,0 +1,95 @@
+# Based on the AUR package by catsout <outline941 at live.com>
+# Modified for wallpaper-engine-kde-plus: extra patches, pinned upstream commits.
+# Contributor: Epix <epixtm@protonmail.com>
+# Contributor: Manuel Hüsers <aur@huesers.de>
+
+
+pkgname=plasma6-wallpapers-wallpaper-engine-git
+pkgver=0.5.4.r124.gca50d24
+pkgrel=1
+options=(!strip)
+pkgdesc="KDE wallpaper plugin integrating Wallpaper Engine (with scene renderer fixes, SceneScript, text, lighting)"
+arch=('x86_64')
+url="https://github.com/catsout/wallpaper-engine-kde-plugin"
+license=('GPL-2.0-only')
+depends=("gcc-libs" "glibc" "kcmutils" "kirigami" "libglvnd" "libplasma"
+         "lz4" "qt6-base" "vulkan-icd-loader")
+makedepends=("cmake" "extra-cmake-modules" "git" "mpv" "ninja" "vulkan-headers")
+optdepends=("mpv: alternative video backend")
+provides=("plasma6-wallpapers-wallpaper-engine")
+conflicts=("plasma6-wallpapers-wallpaper-engine")
+source=("${pkgname}::git+${url}.git#commit=ca50d24388718964ae7e6ab25a438f79a5a74aaa"
+        "backend_scene::git+https://github.com/catsout/wallpaper-scene-renderer.git"
+        "git+https://github.com/KhronosGroup/glslang.git"
+        "nlohmann::git+https://github.com/nlohmann/json.git"
+        "git+https://github.com/KhronosGroup/SPIRV-Reflect.git"
+        "Eigen::git+https://gitlab.com/libeigen/eigen.git"
+        "git+https://github.com/mackron/miniaudio.git"
+        "git+https://github.com/google/googletest.git"
+        "scene-renderer.patch"
+        "plugin.patch")
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
+
+prepare(){
+    declare -ra modules=("${srcdir}/${pkgname}" "${srcdir}/${pkgname}/src/backend_scene"
+                         "${srcdir}/${pkgname}/src/backend_scene/third_party/SPIRV-Reflect")
+    for p in "${modules[@]}"
+    do
+        cd "${p}"
+        git submodule init
+        grep submodule .gitmodules | sed 's/\[submodule "//;s/"\]//' | while read -r module
+        do
+            repo=$(basename "${module}")
+            git config "submodule.${module}.url" "file://${srcdir}/${repo}"
+        done
+        git -c protocol.file.allow=always submodule update --remote
+    done
+    # Pin every submodule to the exact commit the patches were tested against.
+    local -A pins=(
+        ["src/backend_scene"]=476347b292289adfb8e983c5f263a2b77fd69696
+        ["src/backend_scene/third_party/Eigen"]=88d8968abfb9241494b64a04076fbe6a495365e1
+        ["src/backend_scene/third_party/SPIRV-Reflect"]=add6af02277f4dbe88319e90612cdc1721bf9815
+        ["src/backend_scene/third_party/glslang"]=235879694ac7301d493c65a14fffa07bc4eb8b02
+        ["src/backend_scene/third_party/miniaudio"]=877ea4a7c2601c7b0f2a44e83dfac42e6470fea6
+        ["src/backend_scene/third_party/nlohmann"]=d846783474e06a101710339130f89613a4fa933d
+    )
+    for m in "${!pins[@]}"; do
+        local d="${srcdir}/${pkgname}/${m}"
+        # Submodule clones may be shallow: fetch the pinned commit if it is missing.
+        git -C "$d" cat-file -e "${pins[$m]}^{commit}" 2>/dev/null \
+            || git -C "$d" -c protocol.file.allow=always fetch -q --depth=1 origin "${pins[$m]}"
+        git -C "$d" checkout -q --detach "${pins[$m]}"
+    done
+    patch -d "${srcdir}/${pkgname}/src/backend_scene" -p1 -N < "${srcdir}/scene-renderer.patch"
+    patch -d "${srcdir}/${pkgname}" -p1 -N < "${srcdir}/plugin.patch"
+}
+pkgver(){
+    cd "${srcdir}/${pkgname}"
+    git describe --tags --long | sed 's/v//;s/-/.r/;s/-/./g'
+}
+build(){
+    CXXFLAGS+=" -include cassert"
+    cmake -B build -S "${srcdir}/${pkgname}" -G Ninja \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DQT_MAJOR_VERSION=6 \
+        -DBUILD_QML=ON \
+        -DUSE_PLASMAPKG=OFF
+    cmake --build build
+}
+package(){
+    depends+=("kdeclarative" "plasma-workspace" "plasma5support"
+              "python" "python-websockets" "qt6-5compat"
+              "qt6-declarative" "qt6-multimedia" "qt6-webchannel"
+              "qt6-webengine" "qt6-websockets" "gst-libav")
+    DESTDIR="${pkgdir}" cmake --install build
+}

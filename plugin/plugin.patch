@@ -1,0 +1,258 @@
+diff --git a/plugin/contents/config/main.xml b/plugin/contents/config/main.xml
+index 4fdd457..838499e 100644
+--- a/plugin/contents/config/main.xml
++++ b/plugin/contents/config/main.xml
+@@ -42,6 +42,14 @@
+       <label>Pause when PC is on battery power</label>
+       <default>false</default>
+     </entry>
++    <entry name="PauseOnLock" type="Bool">
++      <label>Pause when the screen is locked or the lid is closed</label>
++      <default>true</default>
++    </entry>
++    <entry name="ExperimentalScripts" type="Bool">
++      <label>Experimental SceneScript support</label>
++      <default>false</default>
++    </entry>
+     <entry name="PauseBatPercent" type="Int">
+       <label>Pause Battery Percent</label>
+       <default>0</default>
+diff --git a/plugin/contents/ui/backend/Scene.qml b/plugin/contents/ui/backend/Scene.qml
+index bf3ea25..b9490f8 100644
+--- a/plugin/contents/ui/backend/Scene.qml
++++ b/plugin/contents/ui/backend/Scene.qml
+@@ -29,6 +29,7 @@ Item{
+         fps: background.fps
+         muted: background.mute
+         speed: background.speed
++        scripts: background.experimentalScripts
+         assets: sceneItem.assets
+         Component.onCompleted: {
+             player.setAcceptMouse(true);
+diff --git a/plugin/contents/ui/config.qml b/plugin/contents/ui/config.qml
+index dd4f6a4..dd551f0 100644
+--- a/plugin/contents/ui/config.qml
++++ b/plugin/contents/ui/config.qml
+@@ -28,6 +28,8 @@ ColumnLayout {
+     property alias  cfg_NoRandomWhilePaused: settingPage.cfg_NoRandomWhilePaused
+     property alias  cfg_PauseFilterByScreen: settingPage.cfg_PauseFilterByScreen
+     property alias  cfg_PauseOnBatPower:     settingPage.cfg_PauseOnBatPower
++    property alias  cfg_PauseOnLock:         settingPage.cfg_PauseOnLock
++    property alias  cfg_ExperimentalScripts: settingPage.cfg_ExperimentalScripts
+     property alias  cfg_PauseBatPercent:     settingPage.cfg_PauseBatPercent
+     property int    cfg_DisplayMode
+     property int    cfg_PauseMode
+diff --git a/plugin/contents/ui/main.qml b/plugin/contents/ui/main.qml
+index 25ea65d..5a12f40 100644
+--- a/plugin/contents/ui/main.qml
++++ b/plugin/contents/ui/main.qml
+@@ -25,6 +25,8 @@ Rectangle {
+     property bool   mpvStats: wallpaper.configuration.MpvStats
+ 
+     property bool   pauseOnBatPower: wallpaper.configuration.PauseOnBatPower
++    property bool   pauseOnLock: wallpaper.configuration.PauseOnLock
++    property bool   experimentalScripts: wallpaper.configuration.ExperimentalScripts
+     property int    pauseBatPercent: wallpaper.configuration.PauseBatPercent
+ 
+     
+@@ -51,19 +53,22 @@ Rectangle {
+     }
+ 
+     // auto pause
+-    property bool   ok: !windowModel.reqPause && !powerSource.reqPause
++    property bool   ok: !windowModel.reqPause && !powerSource.reqPause && !sessionPause
++    readonly property bool sessionPause: ttyMonitor.sleeping ||
++        (background.pauseOnLock && (sessionMonitor.locked || sessionMonitor.lidClosed))
++
++    // pause while the screen is locked or the laptop lid is closed
++    SessionMonitor {
++        id: sessionMonitor
++        onLockedChanged: console.log("screen " + (locked ? "locked: pausing" : "unlocked"))
++    }
+ 
+     // detect TTY switch and pause wallpaper(s)
+     TTYSwitchMonitor {
+         id: ttyMonitor
+         onTtySwitch: {
+-            if (sleep) {
+-                console.log("Preparing for sleep (possibly a VT switch)");
+-                this.pause();
+-            } else {
+-                console.log("Waking up (VT switch back)");
+-                this.play();
+-            }
++            // handled through background.ok (sessionPause)
++            console.log(sleep ? "Preparing for sleep (possibly a VT switch)" : "Waking up (VT switch back)");
+         }
+     }
+ 
+diff --git a/plugin/contents/ui/page/SettingPage.qml b/plugin/contents/ui/page/SettingPage.qml
+index 3883ba1..b65cd22 100644
+--- a/plugin/contents/ui/page/SettingPage.qml
++++ b/plugin/contents/ui/page/SettingPage.qml
+@@ -26,6 +26,8 @@ Flickable {
+     property alias cfg_PauseFilterByScreen: ckbox_pauseFilterByScreen.checked
+ 
+     property alias cfg_PauseOnBatPower: chkbox_pauseOnBatPower.checked
++    property alias cfg_PauseOnLock: chkbox_pauseOnLock.checked
++    property alias cfg_ExperimentalScripts: ckbox_experimentalScripts.checked
+     property alias cfg_PauseBatPercent: spin_pauseBatPercent.value
+     property int   cfg_Rotation
+ 
+@@ -103,6 +105,13 @@ Flickable {
+                     id: ckbox_pauseFilterByScreen
+                 }
+             }
++            OptionItem {
++                text: 'Pause when screen is locked or lid is closed'
++                text_color: Theme.textColor
++                actor: Switch {
++                    id: chkbox_pauseOnLock
++                }
++            }
+             OptionItem {
+                 text: 'Pause if PC is on battery power'
+                 text_color: Theme.textColor
+@@ -286,6 +295,14 @@ Flickable {
+                     id: ckbox_mouseInput
+                 }
+             }
++            OptionItem {
++                visible: libcheck.wallpaper
++                text_color: Theme.textColor
++                text: "Scripts (experimental)"
++                actor: Switch {
++                    id: ckbox_experimentalScripts
++                }
++            }
+        }
+ 
+         OptionGroup {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index f5a539b..8544042 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -14,6 +14,7 @@ add_library(${PROJECT_NAME}
+ 	plugin.cpp
+ 	MouseGrabber.cpp
+ 	TTYSwitchMonitor.cpp
++	SessionMonitor.cpp
+     PluginInfo.cpp
+ 	qmldir
+ )
+diff --git a/src/SessionMonitor.cpp b/src/SessionMonitor.cpp
+new file mode 100644
+index 0000000..da96920
+--- /dev/null
++++ b/src/SessionMonitor.cpp
+@@ -0,0 +1,51 @@
++#include "SessionMonitor.hpp"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++using namespace wekde;
++
++namespace
++{
++constexpr const char* SS_SERVICE   = "org.freedesktop.ScreenSaver";
++constexpr const char* SS_PATH      = "/ScreenSaver";
++constexpr const char* SS_IFACE     = "org.freedesktop.ScreenSaver";
++constexpr const char* PM_SERVICE   = "org.kde.Solid.PowerManagement";
++constexpr const char* PM_PATH      = "/org/kde/Solid/PowerManagement";
++constexpr const char* PM_IFACE     = "org.kde.Solid.PowerManagement";
++} // namespace
++
++SessionMonitor::SessionMonitor(QQuickItem* parent): QQuickItem(parent) {
++    auto bus = QDBusConnection::sessionBus();
++    if (! bus.isConnected()) return;
++
++    bus.connect(SS_SERVICE, SS_PATH, SS_IFACE, "ActiveChanged", this, SLOT(onScreenSaverActive(bool)));
++    bus.connect(PM_SERVICE, PM_PATH, PM_IFACE, "lidClosedChanged", this, SLOT(onLidClosed(bool)));
++
++    auto query = [this, &bus](const char* service, const char* path, const char* iface,
++                              const char* method, void (SessionMonitor::*slot)(bool)) {
++        auto  msg     = QDBusMessage::createMethodCall(service, path, iface, method);
++        auto* watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, slot](QDBusPendingCallWatcher* w) {
++            QDBusPendingReply<bool> reply = *w;
++            if (! reply.isError()) (this->*slot)(reply.value());
++            w->deleteLater();
++        });
++    };
++    query(SS_SERVICE, SS_PATH, SS_IFACE, "GetActive", &SessionMonitor::onScreenSaverActive);
++    query(PM_SERVICE, PM_PATH, PM_IFACE, "isLidClosed", &SessionMonitor::onLidClosed);
++}
++
++void SessionMonitor::onScreenSaverActive(bool active) {
++    if (m_locked == active) return;
++    m_locked = active;
++    Q_EMIT lockedChanged();
++}
++
++void SessionMonitor::onLidClosed(bool closed) {
++    if (m_lid_closed == closed) return;
++    m_lid_closed = closed;
++    Q_EMIT lidClosedChanged();
++}
+diff --git a/src/SessionMonitor.hpp b/src/SessionMonitor.hpp
+new file mode 100644
+index 0000000..d425776
+--- /dev/null
++++ b/src/SessionMonitor.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++#include <QQuickItem>
++
++namespace wekde
++{
++
++// Watches the session for states where the wallpaper is not visible:
++// screen locked (org.freedesktop.ScreenSaver) and laptop lid closed (PowerDevil).
++class SessionMonitor : public QQuickItem {
++    Q_OBJECT
++    Q_PROPERTY(bool locked READ locked NOTIFY lockedChanged)
++    Q_PROPERTY(bool lidClosed READ lidClosed NOTIFY lidClosedChanged)
++
++public:
++    SessionMonitor(QQuickItem* parent = nullptr);
++
++    bool locked() const { return m_locked; }
++    bool lidClosed() const { return m_lid_closed; }
++
++Q_SIGNALS:
++    void lockedChanged();
++    void lidClosedChanged();
++
++public Q_SLOTS:
++    void onScreenSaverActive(bool active);
++    void onLidClosed(bool closed);
++
++private:
++    bool m_locked { false };
++    bool m_lid_closed { false };
++};
++
++} // namespace wekde
+diff --git a/src/plugin.cpp b/src/plugin.cpp
+index 4bc817e..bf73d49 100644
+--- a/src/plugin.cpp
++++ b/src/plugin.cpp
+@@ -5,6 +5,7 @@
+ #include "SceneBackend.hpp"
+ #include "MouseGrabber.hpp"
+ #include "TTYSwitchMonitor.hpp"
++#include "SessionMonitor.hpp"
+ #include "PluginInfo.hpp"
+ 
+ constexpr std::array<uint, 2> WPVer { 1, 2 };
+@@ -22,6 +23,7 @@ public:
+         std::setlocale(LC_NUMERIC, "C");
+         qmlRegisterType<mpv::MpvObject>(uri, WPVer[0], WPVer[1], "Mpv");
+         qmlRegisterType<wekde::TTYSwitchMonitor>(uri, WPVer[0], WPVer[1], "TTYSwitchMonitor");
++        qmlRegisterType<wekde::SessionMonitor>(uri, WPVer[0], WPVer[1], "SessionMonitor");
+     }
+ };
+ 

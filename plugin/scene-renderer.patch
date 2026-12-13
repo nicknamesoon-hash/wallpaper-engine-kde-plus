@@ -1,0 +1,3605 @@
+diff --git a/qml_helper/SceneBackend.cpp b/qml_helper/SceneBackend.cpp
+index 4179e46..8128732 100644
+--- a/qml_helper/SceneBackend.cpp
++++ b/qml_helper/SceneBackend.cpp
+@@ -293,6 +293,12 @@ void SceneObject::setMuted(bool value) {
+     SET_PROPERTY(Bool, wallpaper::PROPERTY_MUTED, value);
+ }
+ 
++void SceneObject::setScripts(bool value) {
++    if (m_scripts == value) return;
++    m_scripts = value;
++    SET_PROPERTY(Bool, wallpaper::PROPERTY_SCRIPTS, value);
++}
++
+ void SceneObject::play() { m_scene->play(); }
+ void SceneObject::pause() { m_scene->pause(); }
+ 
+diff --git a/qml_helper/SceneBackend.hpp b/qml_helper/SceneBackend.hpp
+index 69b2d2b..a555994 100644
+--- a/qml_helper/SceneBackend.hpp
++++ b/qml_helper/SceneBackend.hpp
+@@ -22,6 +22,7 @@ class SceneObject : public QQuickItem {
+     Q_PROPERTY(float speed READ speed WRITE setSpeed NOTIFY speedChanged)
+     Q_PROPERTY(float volume READ volume WRITE setVolume NOTIFY volumeChanged)
+     Q_PROPERTY(bool muted READ muted WRITE setMuted)
++    Q_PROPERTY(bool scripts READ scripts WRITE setScripts)
+ public:
+     constexpr static std::string_view CACHE_DIR { "wescene-renderer" };
+     static std::string                GetDefaultCachePath();
+@@ -44,12 +45,14 @@ public:
+     float speed() const;
+     float volume() const;
+     bool  muted() const;
++    bool  scripts() const { return m_scripts; }
+ 
+     void setFps(int);
+     void setFillMode(int);
+     void setSpeed(float);
+     void setVolume(float);
+     void setMuted(bool);
++    void setScripts(bool);
+ 
+     // debug
+     bool vulkanValid() const;
+@@ -86,6 +89,7 @@ private:
+     float m_speed { 1.0f };
+     float m_volume { 1.0f };
+     bool  m_muted { false };
++    bool  m_scripts { false };
+ 
+ public:
+     static void on_update(void* ctx);
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8dd28c9..5e9c5b4 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -49,8 +49,16 @@ add_library(
+   WPSoundParser.cpp
+   WPMdlParser.cpp
+   WPPuppet.cpp
++  Script/SceneScriptRuntime.cpp
++  Text/TextLayers.cpp
+   SceneWallpaper.cpp)
+ 
++# experimental SceneScript support (JavaScript via QJSEngine)
++find_package(Qt6 REQUIRED COMPONENTS Qml Gui)
++file(READ ${CMAKE_CURRENT_SOURCE_DIR}/Script/ScenePrelude.js WP_SCENE_PRELUDE)
++file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ScenePrelude.inc "R\"JSPRELUDE(${WP_SCENE_PRELUDE})JSPRELUDE\"")
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/Script/ScenePrelude.js)
++
+ set(InteralLib
+     wpAudio
+     wpLooper
+@@ -65,8 +73,9 @@ set(InteralLib
+ target_link_libraries(
+   ${PROJECT_NAME}
+   PUBLIC wpUtils
+-  PRIVATE ${InteralLib} nlohmann_json ${LZ4_LIBRARIES}
++  PRIVATE ${InteralLib} nlohmann_json ${LZ4_LIBRARIES} Qt6::Qml Qt6::Gui
+           ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
+ 
+ target_include_directories(${PROJECT_NAME} PUBLIC . Swapchain)
++target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+ set_property(TARGET ${PROJECT_NAME} PROPERTY POSITION_INDEPENDENT_CODE ON)
+diff --git a/src/Interface/IShaderValueUpdater.h b/src/Interface/IShaderValueUpdater.h
+index 9ebb6f8..036e60a 100644
+--- a/src/Interface/IShaderValueUpdater.h
++++ b/src/Interface/IShaderValueUpdater.h
+@@ -5,6 +5,7 @@
+ 
+ #include <functional>
+ #include <string_view>
++#include <array>
+ 
+ namespace wallpaper
+ {
+@@ -30,5 +31,8 @@ public:
+     virtual void MouseInput(double x, double y) = 0;
+     virtual void SetTexelSize(float x, float y) = 0;
+     virtual void SetScreenSize(i32 w, i32 h)    = 0;
++
++    // experimental SceneScript support: per-node color/alpha (rgba) override
++    virtual void SetColorOverride(SceneNode*, const std::array<float, 4>&) {}
+ };
+ } // namespace wallpaper
+diff --git a/src/Scene/CMakeLists.txt b/src/Scene/CMakeLists.txt
+index 6baf7a6..4923763 100644
+--- a/src/Scene/CMakeLists.txt
++++ b/src/Scene/CMakeLists.txt
+@@ -8,6 +8,7 @@ SceneCamera.cpp
+ SceneImageEffectLayer.cpp
+ SceneIndexArray.cpp
+ SceneNode.cpp
++SceneAnimation.cpp
+ SceneVertexArray.cpp
+ SceneShader.cpp
+ )
+diff --git a/src/Scene/SceneAnimation.cpp b/src/Scene/SceneAnimation.cpp
+new file mode 100644
+index 0000000..073a7ce
+--- /dev/null
++++ b/src/Scene/SceneAnimation.cpp
+@@ -0,0 +1,64 @@
++#include "SceneAnimation.h"
++
++#include <algorithm>
++#include <cmath>
++
++using namespace wallpaper;
++
++namespace
++{
++float Bezier(float p0, float p1, float p2, float p3, float s) {
++    float u = 1.0f - s;
++    return u * u * u * p0 + 3.0f * u * u * s * p1 + 3.0f * u * s * s * p2 + s * s * s * p3;
++}
++} // namespace
++
++float SceneAnimTrack::Evaluate(usize channel, double seconds, float fallback) const {
++    if (channel >= channels.size()) return fallback;
++    const auto& keys = channels[channel];
++    if (keys.empty()) return fallback;
++    if (keys.size() == 1) return keys[0].value;
++
++    double total = length > 0.0f ? length : keys.back().frame;
++    if (total <= 0.0) return keys[0].value;
++    double f = seconds * (fps > 0.0f ? fps : 30.0f);
++    switch (mode) {
++    case Mode::Single: f = std::min(f, total); break;
++    case Mode::Loop: f = std::fmod(f, total); break;
++    case Mode::Mirror: {
++        f = std::fmod(f, 2.0 * total);
++        if (f > total) f = 2.0 * total - f;
++        break;
++    }
++    }
++    if (f <= keys.front().frame) return keys.front().value;
++    if (f >= keys.back().frame) return keys.back().value;
++
++    usize i = 0;
++    while (i + 1 < keys.size() && ! (f < keys[i + 1].frame)) i++;
++    const auto& k0 = keys[i];
++    const auto& k1 = keys[std::min(i + 1, keys.size() - 1)];
++    float       d  = k1.frame - k0.frame;
++    if (d <= 0.0f) return k1.value;
++
++    if (! k0.frontOn && ! k1.backOn) {
++        float t = (float)((f - k0.frame) / d);
++        return k0.value + (k1.value - k0.value) * t;
++    }
++    // cubic bezier through the handles; solve x(s) = f by bisection (x is monotonic)
++    float x0 = k0.frame, x3 = k1.frame;
++    float x1 = k0.frontOn ? k0.frame + std::clamp(k0.frontX, 0.0f, 1.0f) * d : k0.frame;
++    float x2 = k1.backOn ? k1.frame + std::clamp(k1.backX, -1.0f, 0.0f) * d : k1.frame;
++    float y0 = k0.value, y3 = k1.value;
++    float y1 = k0.frontOn ? k0.value + k0.frontY : k0.value;
++    float y2 = k1.backOn ? k1.value + k1.backY : k1.value;
++    float lo = 0.0f, hi = 1.0f, s = 0.5f;
++    for (int it = 0; it < 24; it++) {
++        s = 0.5f * (lo + hi);
++        if (Bezier(x0, x1, x2, x3, s) < (float)f)
++            lo = s;
++        else
++            hi = s;
++    }
++    return Bezier(y0, y1, y2, y3, s);
++}
+diff --git a/src/Scene/SceneImageEffectLayer.cpp b/src/Scene/SceneImageEffectLayer.cpp
+index 31fbe49..e3d346a 100644
+--- a/src/Scene/SceneImageEffectLayer.cpp
++++ b/src/Scene/SceneImageEffectLayer.cpp
+@@ -2,6 +2,7 @@
+ #include "SceneNode.h"
+ 
+ #include "SpecTexs.hpp"
++#include <cassert>
+ #include "Core/StringHelper.hpp"
+ 
+ using namespace wallpaper;
+diff --git a/src/Scene/SceneNode.cpp b/src/Scene/SceneNode.cpp
+index 11c6c6b..5e6cb47 100644
+--- a/src/Scene/SceneNode.cpp
++++ b/src/Scene/SceneNode.cpp
+@@ -40,5 +40,8 @@ void SceneNode::MarkTransDirty() {
+         for (auto& child : m_children) {
+             child->MarkTransDirty();
+         }
++        for (auto* child : m_trans_children) {
++            child->MarkTransDirty();
++        }
+     }
+ }
+diff --git a/src/Scene/include/Scene/Scene.h b/src/Scene/include/Scene/Scene.h
+index c4968aa..421780f 100644
+--- a/src/Scene/include/Scene/Scene.h
++++ b/src/Scene/include/Scene/Scene.h
+@@ -1,10 +1,14 @@
+ #pragma once
+ #include <unordered_map>
++#include <array>
++#include <string>
++#include <vector>
+ 
+ #include "SceneTexture.h"
+ #include "SceneRenderTarget.h"
+ #include "SceneNode.h"
+ #include "SceneLight.hpp"
++#include "SceneAnimation.h"
+ 
+ #include "Core/NoCopyMove.hpp"
+ 
+@@ -18,6 +22,35 @@ namespace fs
+ {
+ class VFS;
+ }
++
++// One property of a layer driven by a SceneScript (experimental)
++struct SceneScriptBinding {
++    std::string property;
++    std::string source;
++    std::string scriptProperties; // json object with user values
++};
++
++// A layer as seen by SceneScripts. node may be null for unsupported layer kinds (e.g. text).
++struct SceneScriptLayer {
++    i32                     id { -1 };
++    i32                     parentId { -1 };
++    std::string             name;
++    std::string             kind;
++    SceneNode*              transNode { nullptr };
++    std::vector<SceneNode*> matNodes;
++    std::array<float, 3>    translateOffset { 0.0f, 0.0f, 0.0f };
++    std::array<float, 3>    origin { 0.0f, 0.0f, 0.0f };
++    std::array<float, 3>    scale { 1.0f, 1.0f, 1.0f };
++    std::array<float, 3>    angles { 0.0f, 0.0f, 0.0f }; // radians
++    std::array<float, 3>    color { 1.0f, 1.0f, 1.0f };
++    std::array<float, 2>    size { 0.0f, 0.0f };
++    float                   alpha { 1.0f };
++    bool                    visible { true };
++    std::vector<SceneNode*> allNodes; // every node drawing this layer (effects included)
++    std::string             text;
++    std::vector<SceneScriptBinding> bindings;
++};
++
+ class Scene : NoCopy, NoMove {
+ public:
+     Scene();
+@@ -50,6 +83,22 @@ public:
+     std::array<float, 3> clearColor { 1.0f, 1.0f, 1.0f };
+ 
+     double elapsingTime { 0.0f }, frameTime { 0.0f };
++
++    // text layers drawn from generated textures: object id -> texture name
++    std::unordered_map<i32, std::string> textTextures;
++    // std::unordered_map<i32, TextLayerSpec>, owned here (opaque for the Scene library)
++    std::shared_ptr<void> textLayers;
++
++    // keyframe animations of layer properties
++    std::vector<SceneAnimTrack> animTracks;
++
++    // transform-only nodes for group objects (keep alive, never drawn)
++    std::vector<std::shared_ptr<SceneNode>> groupNodes;
++
++    // experimental SceneScript support
++    bool                          scriptsEnabled { false };
++    std::string                   userPropertiesJson; // project.json general.properties
++    std::vector<SceneScriptLayer> scriptLayers;
+     void   PassFrameTime(double t) {
+           frameTime = t;
+           elapsingTime += t;
+diff --git a/src/Scene/include/Scene/SceneAnimation.h b/src/Scene/include/Scene/SceneAnimation.h
+new file mode 100644
+index 0000000..7542f8c
+--- /dev/null
++++ b/src/Scene/include/Scene/SceneAnimation.h
+@@ -0,0 +1,58 @@
++#pragma once
++// Keyframe animations of layer properties (Wallpaper Engine timeline animations):
++// {"animation": {"c0": [keyframes], "c1": ..., "options": {fps, length, mode}}, "value": v}
++#include <array>
++#include <string>
++#include <vector>
++
++#include "Core/Literals.hpp"
++
++namespace wallpaper
++{
++class SceneNode;
++
++struct SceneAnimKey {
++    float frame { 0.0f };
++    float value { 0.0f };
++    // bezier handles: x as a fraction of the neighbouring segment, y as a value offset
++    float frontX { 0.0f }, frontY { 0.0f };
++    float backX { 0.0f }, backY { 0.0f };
++    bool  frontOn { false }, backOn { false };
++};
++
++struct SceneAnimTrack {
++    enum class Prop
++    {
++        Alpha,
++        Origin,
++        Scale,
++        Angles,
++        Color
++    };
++    enum class Mode
++    {
++        Single,
++        Loop,
++        Mirror
++    };
++
++    Prop                                     prop { Prop::Alpha };
++    Mode                                     mode { Mode::Loop };
++    float                                    fps { 30.0f };
++    float                                    length { 0.0f }; // frames
++    std::array<std::vector<SceneAnimKey>, 3> channels;
++
++    // targets and static values of the layer
++    SceneNode*              trans { nullptr };
++    std::vector<SceneNode*> mats;
++    std::array<float, 3>    offset { 0.0f, 0.0f, 0.0f };
++    std::array<float, 3>    origin { 0.0f, 0.0f, 0.0f };
++    std::array<float, 3>    scale { 1.0f, 1.0f, 1.0f };
++    std::array<float, 3>    angles { 0.0f, 0.0f, 0.0f };
++    std::array<float, 3>    color { 1.0f, 1.0f, 1.0f };
++    float                   alpha { 1.0f };
++
++    // value of one channel at a time in seconds
++    float Evaluate(usize channel, double seconds, float fallback) const;
++};
++} // namespace wallpaper
+diff --git a/src/Scene/include/Scene/SceneNode.h b/src/Scene/include/Scene/SceneNode.h
+index b0fad20..6083df5 100644
+--- a/src/Scene/include/Scene/SceneNode.h
++++ b/src/Scene/include/Scene/SceneNode.h
+@@ -39,8 +39,19 @@ public:
+ 
+     const auto& Translate() const { return m_translate; }
+     const auto& Rotation() const { return m_rotation; }
+-    void        SetRotation(Eigen::Vector3f v) { m_rotation = v; }
+-    void        SetTranslate(Eigen::Vector3f v) { m_translate = v; }
++    const auto& Scale() const { return m_scale; }
++    void        SetRotation(Eigen::Vector3f v) {
++               m_rotation = v;
++               MarkTransDirty();
++    }
++    void SetTranslate(Eigen::Vector3f v) {
++        m_translate = v;
++        MarkTransDirty();
++    }
++    void SetScale(Eigen::Vector3f v) {
++        m_scale = v;
++        MarkTransDirty();
++    }
+ 
+     void CopyTrans(const SceneNode& node) {
+         m_translate = node.m_translate;
+@@ -60,6 +71,20 @@ public:
+ 
+     i32& ID() { return m_id; }
+ 
++    // Make this node's transform relative to another node (Wallpaper Engine "parent")
++    // without changing the drawing order in the scene graph.
++    void SetTransParent(SceneNode* p) {
++        if (p == nullptr || p == this) return;
++        m_parent = p;
++        p->m_trans_children.push_back(this);
++        m_dirty = false;
++        MarkTransDirty();
++    }
++
++    // experimental SceneScript: hidden nodes are skipped when rendering
++    bool Visible() const { return m_visible; }
++    void SetVisible(bool v) { m_visible = v; }
++
+ private:
+     // mark self and all children
+     void MarkTransDirty();
+@@ -68,6 +93,7 @@ private:
+     std::string m_name;
+ 
+     bool            m_dirty;
++    bool            m_visible { true };
+     Eigen::Matrix4d m_trans;
+ 
+     Eigen::Vector3f m_translate { 0.0f, 0.0f, 0.0f };
+@@ -82,5 +108,6 @@ private:
+     SceneNode* m_parent { nullptr };
+ 
+     std::list<std::shared_ptr<SceneNode>> m_children;
++    std::vector<SceneNode*>               m_trans_children; // nodes parented by transform only
+ };
+ } // namespace wallpaper
+diff --git a/src/SceneWallpaper.cpp b/src/SceneWallpaper.cpp
+index e5bfbec..15e0b1f 100644
+--- a/src/SceneWallpaper.cpp
++++ b/src/SceneWallpaper.cpp
+@@ -7,6 +7,8 @@
+ #include "Timer/FrameTimer.hpp"
+ #include "Utils/FpsCounter.h"
+ #include "WPSceneParser.hpp"
++#include "Script/SceneScriptRuntime.hpp"
++#include "Text/TextLayers.hpp"
+ #include "Scene/Scene.h"
+ #include "Particle/ParticleSystem.h"
+ #include "Interface/IShaderValueUpdater.h"
+@@ -22,6 +24,9 @@
+ #include "VulkanRender/SceneToRenderGraph.hpp"
+ #include "VulkanRender/VulkanRender.hpp"
+ #include <atomic>
++#include <filesystem>
++#include <fstream>
++#include <nlohmann/json.hpp>
+ 
+ using namespace wallpaper;
+ 
+@@ -136,6 +141,7 @@ public:
+         : main_handler(m), m_render(std::make_unique<vulkan::VulkanRender>()) {}
+     virtual ~RenderHandler() {
+         frame_timer.Stop();
++        m_script.reset();
+         m_render->destroy();
+         LOG_INFO("render handler deleted");
+     }
+@@ -181,6 +187,16 @@ private:
+                 auto pos = m_mouse_pos.load();
+                 m_scene->shaderValueUpdater->MouseInput(pos[0], pos[1]);
+             }
++            ApplyAnimations();
++            if (m_script) {
++                try {
++                    m_script->Frame(m_scene->frameTime, m_scene->elapsingTime, m_mouse_pos.load());
++                } catch (const std::exception& e) {
++                    LOG_ERROR("scenescript: %s, scripts disabled", e.what());
++                    m_script.reset();
++                }
++            }
++            if (m_script) UpdateTexts();
+             m_scene->paritileSys->Emitt();
+ 
+             m_render->drawFrame(*m_scene);
+@@ -197,6 +213,84 @@ private:
+         }
+         frame_timer.FrameEnd();
+     }
++    // keyframe animations of layer properties (alpha, origin, scale, angles, color)
++    void ApplyAnimations() {
++        const double t       = m_scene->elapsingTime;
++        auto*        updater = m_scene->shaderValueUpdater.get();
++        using P              = SceneAnimTrack::Prop;
++        for (const auto& tr : m_scene->animTracks) {
++            switch (tr.prop) {
++            case P::Alpha:
++            case P::Color: {
++                if (updater == nullptr) break;
++                std::array<float, 4> rgba { tr.color[0], tr.color[1], tr.color[2], tr.alpha };
++                if (tr.prop == P::Alpha)
++                    rgba[3] = tr.Evaluate(0, t, tr.alpha);
++                else
++                    for (usize i = 0; i < 3; i++) rgba[i] = tr.Evaluate(i, t, tr.color[i]);
++                for (auto* n : tr.mats) updater->SetColorOverride(n, rgba);
++                break;
++            }
++            case P::Origin: {
++                Eigen::Vector3f v;
++                for (usize i = 0; i < 3; i++)
++                    v[(Eigen::Index)i] = tr.Evaluate(i, t, tr.origin[i]) + tr.offset[i];
++                tr.trans->SetTranslate(v);
++                break;
++            }
++            case P::Scale: {
++                Eigen::Vector3f v;
++                for (usize i = 0; i < 3; i++) v[(Eigen::Index)i] = tr.Evaluate(i, t, tr.scale[i]);
++                tr.trans->SetScale(v);
++                break;
++            }
++            case P::Angles: {
++                Eigen::Vector3f v;
++                for (usize i = 0; i < 3; i++) v[(Eigen::Index)i] = tr.Evaluate(i, t, tr.angles[i]);
++                tr.trans->SetRotation(v);
++                break;
++            }
++            }
++        }
++    }
++
++    // re-render text layers whose text a script changed (at most twice a second each)
++    void UpdateTexts() {
++        auto changes = m_script->TakeTextChanges();
++        if (! m_scene->textLayers) return;
++        for (auto& [id, text] : changes) m_pending_text[id] = std::move(text);
++        if (m_pending_text.empty()) return;
++        auto& specs = *std::static_pointer_cast<std::unordered_map<i32, TextLayerSpec>>(m_scene->textLayers);
++        const double now = m_scene->elapsingTime;
++        int          done = 0;
++        for (auto it = m_pending_text.begin(); it != m_pending_text.end() && done < 8;) {
++            auto sit = specs.find(it->first);
++            if (sit == specs.end()) {
++                it = m_pending_text.erase(it);
++                continue;
++            }
++            double& last = m_text_updated[it->first];
++            if (now - last < 0.5 && last > 0.0) {
++                ++it;
++                continue;
++            }
++            auto& spec = sit->second;
++            if (spec.text != it->second) {
++                spec.text   = it->second;
++                auto pixels = RenderTextPixels(spec);
++                bool ok = m_render->UpdateTexture(spec.texName, pixels, (uint32_t)spec.width, (uint32_t)spec.height);
++                static int logged = 0;
++                if (logged < 20) {
++                    logged++;
++                    LOG_INFO("text: layer %d -> \"%s\" %s", it->first, spec.text.c_str(), ok ? "updated" : "NOT updated");
++                }
++                done++;
++            }
++            last = now;
++            it   = m_pending_text.erase(it);
++        }
++    }
++
+     MHANDLER_CMD(SET_FILLMODE) {
+         int32_t value;
+         if (msg->findInt32("value", &value)) {
+@@ -207,13 +301,20 @@ private:
+         }
+     }
+     MHANDLER_CMD(SET_SCENE) {
++        m_script.reset(); // destroy on the render thread, before the old scene goes away
++        m_pending_text.clear();
++        m_text_updated.clear();
+         if (msg->findObject("scene", &m_scene)) {
++            if (m_scene->scriptsEnabled) m_script = CreateSceneScriptRuntime(*m_scene);
+             if (m_rg) m_render->clearLastRenderGraph();
++            LOG_INFO("building render graph");
+             m_rg = sceneToRenderGraph(*m_scene);
++            LOG_INFO("render graph built, compiling");
+ 
+             if (main_handler.isGenGraphviz()) m_rg->ToGraphviz("graph.dot");
+             m_render->compileRenderGraph(*m_scene, *m_rg);
+             m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
++            LOG_INFO("render graph compiled");
+         }
+     }
+     MHANDLER_CMD(SET_SPEED) { msg->findFloat("value", &m_speed); }
+@@ -235,6 +336,10 @@ private:
+     std::shared_ptr<Scene> m_scene { nullptr };
+     float                  m_speed { 1.0f };
+ 
++    std::unique_ptr<ISceneScriptRuntime> m_script;
++    std::unordered_map<i32, std::string> m_pending_text;
++    std::unordered_map<i32, double>      m_text_updated;
++
+     std::unique_ptr<vulkan::VulkanRender> m_render;
+     std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
+ 
+@@ -353,6 +458,13 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
+             std::shared_ptr<FirstFrameCallback> cb;
+             msg->findObject("value", &cb);
+             m_first_frame_callback = *cb;
++        } else if (property == PROPERTY_SCRIPTS) {
++            bool v { false };
++            if (msg->findBool("value", &v) && v != m_scene_parser.ScriptsEnabled()) {
++                m_scene_parser.SetScriptsEnabled(v);
++                LOG_INFO("scenescript: experimental scripts %s", v ? "enabled" : "disabled");
++                CALL_MHANDLER_CMD(LOAD_SCENE, msg);
++            }
+         } else if (property == PROPERTY_SPEED) {
+             float speed { 1.0f };
+             if (msg->findFloat("value", &speed)) {
+@@ -445,11 +557,44 @@ void MainHandler::loadScene() {
+             LOG_ERROR("Not supported scene type");
+             return;
+         }
+-        scene = m_scene_parser.Parse(scene_id, scene_src, vfs, *m_sound_manager);
++        // user properties (project.json next to the scene): bound values in the scene
++        // and engine.userProperties for scripts
++        std::string user_props;
++        try {
++            std::string src = m_source;
++            if (src.rfind("file://", 0) == 0) src = src.substr(7);
++            auto          proj = std::filesystem::path(src).parent_path() / "project.json";
++            std::ifstream f(proj);
++            if (f) {
++                auto j = nlohmann::json::parse(f, nullptr, false);
++                if (! j.is_discarded() && j.contains("general") && j.at("general").contains("properties"))
++                    user_props = j.at("general").at("properties").dump();
++            }
++        } catch (const std::exception& e) {
++            LOG_ERROR("project.json: %s", e.what());
++        }
++        try {
++            m_scene_parser.SetUserProperties(user_props);
++            scene = m_scene_parser.Parse(scene_id, scene_src, vfs, *m_sound_manager);
++        } catch (const std::exception& e) {
++            LOG_ERROR("scene load failed, wallpaper not shown: %s", e.what());
++            scene = nullptr;
++        }
++        if (! scene) {
++            LOG_ERROR("scene could not be loaded");
++            return;
++        }
+         scene->vfs.swap(pVfs);
++        scene->userPropertiesJson = user_props;
+     }
+ 
+     {
++        LOG_INFO("scene parsed, sending to renderer");
++        if (std::getenv("WE_EXIT_AFTER_PARSE")) {
++            LOG_INFO("WE_EXIT_AFTER_PARSE");
++            std::fflush(nullptr);
++            std::_Exit(0);
++        }
+         auto msg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_SCENE);
+         msg->setObject("scene", scene);
+         msg->post();
+diff --git a/src/SceneWallpaper.hpp b/src/SceneWallpaper.hpp
+index 58f8df7..3e8d31a 100644
+--- a/src/SceneWallpaper.hpp
++++ b/src/SceneWallpaper.hpp
+@@ -20,6 +20,7 @@ constexpr std::string_view PROPERTY_VOLUME               = "volume";
+ constexpr std::string_view PROPERTY_MUTED                = "muted";
+ constexpr std::string_view PROPERTY_CACHE_PATH           = "cache_path";
+ constexpr std::string_view PROPERTY_FIRST_FRAME_CALLBACK = "first_frame_callback";
++constexpr std::string_view PROPERTY_SCRIPTS              = "scripts";
+ 
+ #include "Core/NoCopyMove.hpp"
+ class MainHandler;
+diff --git a/src/Script/ScenePrelude.js b/src/Script/ScenePrelude.js
+new file mode 100644
+index 0000000..93c53c7
+--- /dev/null
++++ b/src/Script/ScenePrelude.js
+@@ -0,0 +1,533 @@
++// Experimental SceneScript compatibility prelude.
++// Evaluated once per scene; returns the runtime object used from C++.
++(function () {
++    'use strict';
++    const logs = [];
++    function log(level, args) {
++        if (logs.length > 200) return;
++        try {
++            logs.push(level + ': ' + Array.prototype.map.call(args, function (a) {
++                if (a === null || a === undefined) return String(a);
++                if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
++                return String(a);
++            }).join(' '));
++        } catch (e) { /* ignore */ }
++    }
++    const consoleObj = {
++        log: function () { log('log', arguments); },
++        info: function () { log('info', arguments); },
++        warn: function () { log('warn', arguments); },
++        error: function () { log('error', arguments); },
++        debug: function () { },
++    };
++
++    function num(v, d) { return (typeof v === 'number' && isFinite(v)) ? v : d; }
++
++    // ------------------------------------------------------------------ vectors
++    function makeVec(N, keys) {
++        function V(a, b, c, d) {
++            if (!(this instanceof V)) return new V(a, b, c, d);
++            let vals;
++            if (a !== null && typeof a === 'object') {
++                vals = keys.map(function (k, i) { return num(a[k] !== undefined ? a[k] : a[i], 0); });
++            } else if (typeof a === 'string') {
++                const p = a.trim().split(/[\s,]+/).map(Number);
++                vals = keys.map(function (k, i) { return num(p[i], p.length === 1 ? num(p[0], 0) : 0); });
++            } else if (typeof a === 'number' && b === undefined) {
++                vals = keys.map(function () { return num(a, 0); });
++            } else {
++                const args = [a, b, c, d];
++                vals = keys.map(function (k, i) { return num(args[i], 0); });
++            }
++            for (let i = 0; i < N; i++) this[keys[i]] = vals[i];
++        }
++        function op(f) {
++            return function (o) {
++                const self = this;
++                const r = new V(0);
++                for (let i = 0; i < N; i++) {
++                    const k = keys[i];
++                    const ov = (typeof o === 'number') ? o : num(o && o[k], 0);
++                    r[k] = f(self[k], ov);
++                }
++                return r;
++            };
++        }
++        const P = V.prototype;
++        P.add = op(function (a, b) { return a + b; });
++        P.subtract = op(function (a, b) { return a - b; });
++        P.multiply = op(function (a, b) { return a * b; });
++        P.divide = op(function (a, b) { return b === 0 ? 0 : a / b; });
++        P.min = op(Math.min);
++        P.max = op(Math.max);
++        P.copy = function () { return new V(this); };
++        P.lengthSqr = function () { let s = 0; for (let i = 0; i < N; i++) s += this[keys[i]] * this[keys[i]]; return s; };
++        P.length = function () { return Math.sqrt(this.lengthSqr()); };
++        P.normalize = function () { const l = this.length() || 1; return this.divide(l); };
++        P.dot = function (o) { let s = 0; for (let i = 0; i < N; i++) s += this[keys[i]] * num(o[keys[i]], 0); return s; };
++        P.mix = function (o, t) { const self = this; const r = new V(0); for (let i = 0; i < N; i++) { const k = keys[i]; r[k] = self[k] + (num(o[k], 0) - self[k]) * t; } return r; };
++        P.equals = function (o) { for (let i = 0; i < N; i++) if (this[keys[i]] !== (o && o[keys[i]])) return false; return true; };
++        P.negate = function () { return this.multiply(-1); };
++        ['abs', 'round', 'floor', 'ceil', 'sign', 'trunc'].forEach(function (fn) {
++            P[fn] = function () { const r = new V(0); for (let i = 0; i < N; i++) r[keys[i]] = Math[fn](this[keys[i]]); return r; };
++        });
++        P.reflect = function (n) { return this.subtract(n.multiply(2 * this.dot(n))); };
++        P.toString = function () { const self = this; return keys.map(function (k) { return self[k]; }).join(' '); };
++        if (N === 3) {
++            P.cross = function (o) { return new V(this.y * o.z - this.z * o.y, this.z * o.x - this.x * o.z, this.x * o.y - this.y * o.x); };
++        }
++        if (N === 2) {
++            P.perpendicular = function () { return new V(-this.y, this.x); };
++        }
++        // colour-style aliases
++        const alias = { r: 'x', g: 'y', b: 'z', a: 'w' };
++        Object.keys(alias).forEach(function (k) {
++            if (keys.indexOf(alias[k]) < 0) return;
++            Object.defineProperty(P, k, {
++                get: function () { return this[alias[k]]; },
++                set: function (v) { this[alias[k]] = v; },
++            });
++        });
++        return V;
++    }
++    const Vec2 = makeVec(2, ['x', 'y']);
++    const Vec3 = makeVec(3, ['x', 'y', 'z']);
++    const Vec4 = makeVec(4, ['x', 'y', 'z', 'w']);
++    Vec3.prototype.xy = function () { return new Vec2(this.x, this.y); };
++
++    // minimal 4x4 matrix (column-major, translation in m[12..14])
++    function Mat4(m) {
++        if (!(this instanceof Mat4)) return new Mat4(m);
++        this.m = (m && m.length === 16) ? Array.prototype.slice.call(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
++    }
++    Mat4.prototype.translation = function (v) {
++        if (v !== undefined) { const n = new Vec3(v); this.m[12] = n.x; this.m[13] = n.y; this.m[14] = n.z; return this; }
++        return new Vec3(this.m[12], this.m[13], this.m[14]);
++    };
++    Mat4.prototype.copy = function () { return new Mat4(this.m); };
++    Mat4.prototype.multiply = function (o) {
++        const a = this.m, b = o.m, r = new Array(16);
++        for (let c = 0; c < 4; c++) for (let rI = 0; rI < 4; rI++) {
++            let s = 0;
++            for (let k = 0; k < 4; k++) s += a[k * 4 + rI] * b[c * 4 + k];
++            r[c * 4 + rI] = s;
++        }
++        return new Mat4(r);
++    };
++    Mat4.prototype.transformVector = function (v) {
++        const m = this.m;
++        return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13], m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]);
++    };
++    Mat4.prototype.rotateVector = function (v) {
++        const m = this.m;
++        return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z, m[1] * v.x + m[5] * v.y + m[9] * v.z, m[2] * v.x + m[6] * v.y + m[10] * v.z);
++    };
++    Mat4.prototype.inverse = function () { const r = this.copy(); r.m[12] = -r.m[12]; r.m[13] = -r.m[13]; r.m[14] = -r.m[14]; return r; };
++    Mat4.createFromAxisAngle = function (axis, deg) {
++        const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
++        const n = new Vec3(axis).normalize(), x = n.x, y = n.y, z = n.z;
++        return new Mat4([t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0, t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1]);
++    };
++    const MediaPlaybackEvent = { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
++
++    // ------------------------------------------------------------------ math modules
++    function mixAny(a, b, t) {
++        if (typeof a === 'number') return a + (b - a) * t;
++        if (a && typeof a.mix === 'function') return a.mix(b, t);
++        return a;
++    }
++    const WEMath = {
++        PI: Math.PI,
++        deg2rad: Math.PI / 180,
++        rad2deg: 180 / Math.PI,
++        mix: mixAny,
++        lerp: mixAny,
++        clamp: function (v, a, b) { return Math.min(Math.max(v, a), b); },
++        saturate: function (v) { return Math.min(Math.max(v, 0), 1); },
++        fract: function (v) { return v - Math.floor(v); },
++        smoothStep: function (e0, e1, x) {
++            const t = Math.min(Math.max((x - e0) / ((e1 - e0) || 1), 0), 1);
++            return t * t * (3 - 2 * t);
++        },
++        step: function (e, x) { return x < e ? 0 : 1; },
++        sign: Math.sign,
++    };
++    const WEVector = {
++        angleVector2: function (deg) { const r = deg * Math.PI / 180; return new Vec2(Math.cos(r), Math.sin(r)); },
++        vectorAngle2: function (v) { return Math.atan2(v.y, v.x) * 180 / Math.PI; },
++    };
++    const WEColor = {
++        rgb2hsv: function (c) {
++            const r = c.x, g = c.y, b = c.z;
++            const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
++            let h = 0;
++            if (d !== 0) {
++                if (max === r) h = ((g - b) / d) % 6;
++                else if (max === g) h = (b - r) / d + 2;
++                else h = (r - g) / d + 4;
++                h /= 6;
++                if (h < 0) h += 1;
++            }
++            return new Vec3(h, max === 0 ? 0 : d / max, max);
++        },
++        hsv2rgb: function (c) {
++            const h = ((c.x % 1) + 1) % 1, s = c.y, v = c.z;
++            const i = Math.floor(h * 6), f = h * 6 - i;
++            const p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
++            const m = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
++            return new Vec3(m[0], m[1], m[2]);
++        },
++        normalizeColor: function (c) { return new Vec3(c).divide(255); },
++        expandColor: function (c) { return new Vec3(c).multiply(255); },
++    };
++
++    // ------------------------------------------------------------------ catch-all stub
++    const stub = new Proxy(function () { }, {
++        get: function (t, k) {
++            if (k === Symbol.toPrimitive) return function () { return 0; };
++            if (k === 'then') return undefined;
++            if (k === 'length' || k === 'frameCount' || k === 'rate') return 0;
++            if (k === 'visible' || k === 'isPlaying') return false;
++            return stub;
++        },
++        set: function () { return true; },
++        apply: function () { return stub; },
++    });
++
++    // ------------------------------------------------------------------ layers
++    const layers = [];
++    const byName = {};
++    const byId = {};
++
++    function Layer(rec) { this.__r = rec; }
++    function vecProp(name, Ctor) {
++        Object.defineProperty(Layer.prototype, name, {
++            get: function () { return new Ctor(this.__r[name]); },
++            set: function (v) {
++                const n = (v !== null && typeof v === 'object') ? new Ctor(v) : new Ctor(v);
++                const r = this.__r[name];
++                const keys = ['x', 'y', 'z'];
++                for (let i = 0; i < r.length; i++) r[i] = num(n[keys[i]], r[i]);
++                this.__r.dirty = true;
++            },
++        });
++    }
++    vecProp('origin', Vec3);
++    vecProp('scale', Vec3);
++    vecProp('angles', Vec3);
++    vecProp('color', Vec3);
++    vecProp('size', Vec2);
++    Object.defineProperty(Layer.prototype, 'alpha', {
++        get: function () { return this.__r.alpha; },
++        set: function (v) { this.__r.alpha = num(Number(v), this.__r.alpha); this.__r.dirty = true; },
++    });
++    Object.defineProperty(Layer.prototype, 'visible', {
++        get: function () { return this.__r.visible; },
++        set: function (v) { this.__r.visible = !!v; this.__r.dirty = true; },
++    });
++    Object.defineProperty(Layer.prototype, 'text', {
++        get: function () { return this.__r.text; },
++        set: function (v) { const s = String(v); if (s !== this.__r.text) { this.__r.text = s; this.__r.textDirty = true; } },
++    });
++    Object.defineProperty(Layer.prototype, 'name', { get: function () { return this.__r.name; } });
++    Object.defineProperty(Layer.prototype, 'id', { get: function () { return this.__r.id; } });
++    Object.defineProperty(Layer.prototype, 'debugName', { get: function () { return this.__r.name; } });
++    Layer.prototype.getParent = function () { return byId[this.__r.parentId] || null; };
++    Layer.prototype.getChildren = function () { const id = this.__r.id; return layers.filter(function (l) { return l.__r.parentId === id; }); };
++    Layer.prototype.setParent = function () { };
++    Layer.prototype.isVisible = function () { return this.__r.visible; };
++    Layer.prototype.setVisible = function (v) { this.visible = v; };
++    Layer.prototype.getTextureAnimation = function () { return stub; };
++    Layer.prototype.getAnimation = function () { return stub; };
++    Layer.prototype.getAnimationLayer = function () { return stub; };
++    Layer.prototype.getAnimationLayerCount = function () { return 0; };
++    Layer.prototype.getVideoTexture = function () { return stub; };
++    Layer.prototype.getEffect = function () { return stub; };
++    Layer.prototype.getEffectCount = function () { return 0; };
++    Layer.prototype.getMaterial = function () { return stub; };
++    Layer.prototype.play = function () { };
++    Layer.prototype.pause = function () { };
++    Layer.prototype.stop = function () { };
++    Layer.prototype.isPlaying = function () { return true; };
++    Layer.prototype.getTransformMatrix = function () {
++        const r = this.__r;
++        const m = Mat4.createFromAxisAngle(new Vec3(0, 0, 1), r.angles[2]);
++        for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) m.m[i * 4 + k] *= r.scale[i];
++        m.m[12] = r.origin[0]; m.m[13] = r.origin[1]; m.m[14] = r.origin[2];
++        return m;
++    };
++    Layer.prototype.getBoneCount = function () { return 0; };
++    Layer.prototype.getBoneIndex = function () { return -1; };
++    Layer.prototype.getBoneTransform = function () { return new Mat4(); };
++    Layer.prototype.setBoneTransform = function () { };
++    Layer.prototype.applyBonePhysicsImpulse = function () { };
++    Layer.prototype.emitParticles = function () { };
++    Layer.prototype.addEndedCallback = function () { };
++    Layer.prototype.setFrame = function () { };
++    Layer.prototype.getFrame = function () { return 0; };
++    Layer.prototype.setCurrentTime = function () { };
++    Layer.prototype.getCurrentTime = function () { return 0; };
++    Layer.prototype.getBounds = function () {
++        const r = this.__r;
++        const hw = Math.abs(r.size[0] * r.scale[0]) / 2, hh = Math.abs(r.size[1] * r.scale[1]) / 2;
++        return { min: new Vec2(r.origin[0] - hw, r.origin[1] - hh), max: new Vec2(r.origin[0] + hw, r.origin[1] + hh) };
++    };
++
++    const sceneObj = {
++        getLayer: function (key) {
++            if (typeof key === 'number') return byId[key] || layers[key] || null;
++            return byName[key] || null;
++        },
++        getLayerByIndex: function (i) { return layers[i] || null; },
++        getLayerCount: function () { return layers.length; },
++        getLayerIndex: function (l) { return layers.indexOf(l); },
++        enumerateLayers: function () { return layers.slice(); },
++        getInitialLayerConfig: function (l) {
++            const i = l && l.__r ? l.__r.init : null;
++            return i ? { origin: new Vec3(i.origin), scale: new Vec3(i.scale), angles: new Vec3(i.angles), alpha: i.alpha, visible: i.visible } : null;
++        },
++        getCameraTransforms: function () { return { eye: new Vec3(0, 0, 1), center: new Vec3(0, 0, 0), up: new Vec3(0, 1, 0) }; },
++        setCameraTransforms: function () { },
++        createLayer: function () { return null; },
++        destroyLayer: function () { },
++        sortLayer: function () { },
++        clearColor: new Vec3(0, 0, 0),
++        bloomStrength: 0,
++        bloomThreshold: 0,
++    };
++
++    // ------------------------------------------------------------------ engine & co
++    let timerSeq = 1;
++    const timers = {};
++    let nowMs = 0;
++    function addTimer(fn, ms, repeat) {
++        const id = timerSeq++;
++        timers[id] = { fn: fn, ms: Math.max(0, num(ms, 0)), due: nowMs + Math.max(0, num(ms, 0)), repeat: repeat };
++        return id;
++    }
++    const engine = {
++        frametime: 0,
++        runtime: 0,
++        timeOfDay: 0,
++        canvasSize: new Vec2(1920, 1080),
++        screenResolution: new Vec2(1920, 1080),
++        userProperties: {},
++        colorScheme: new Vec3(0.5, 0.5, 0.5),
++        AUDIO_RESOLUTION_16: 16,
++        AUDIO_RESOLUTION_32: 32,
++        AUDIO_RESOLUTION_64: 64,
++        isDesktopDevice: function () { return true; },
++        isMobileDevice: function () { return false; },
++        isWallpaper: function () { return true; },
++        isScreensaver: function () { return false; },
++        isRunningInEditor: function () { return false; },
++        isPortrait: function () { return false; },
++        isLandscape: function () { return true; },
++        setTimeout: function (fn, ms) { return addTimer(fn, ms, false); },
++        setInterval: function (fn, ms) { return addTimer(fn, ms, true); },
++        clearTimeout: function (id) { delete timers[id]; },
++        clearInterval: function (id) { delete timers[id]; },
++        registerAudioBuffers: function (res) {
++            const n = num(res, 16);
++            return { left: new Float32Array(n), right: new Float32Array(n), average: new Float32Array(n), resolution: n };
++        },
++        registerAsset: function (p) { return p; },
++        openUserShortcut: function () { },
++    };
++    const input = {
++        cursorWorldPosition: new Vec3(0, 0, 0),
++        cursorScreenPosition: new Vec2(0, 0),
++        cursorLeftDown: false,
++    };
++    const shared = {};
++    const storage = {};
++    const localStorage = {
++        LOCATION_GLOBAL: 'global',
++        LOCATION_SCREEN: 'screen',
++        get: function (k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : undefined; },
++        set: function (k, v) { storage[k] = v; },
++        delete: function (k) { delete storage[k]; },
++        remove: function (k) { delete storage[k]; },
++        clear: function () { Object.keys(storage).forEach(function (k) { delete storage[k]; }); },
++    };
++
++    function makeCreateScriptProperties(userJson) {
++        let user = {};
++        try { user = userJson ? JSON.parse(userJson) : {}; } catch (e) { user = {}; }
++        return function createScriptProperties() {
++            const props = {};
++            const builder = {};
++            function add(kind) {
++                return function (o) {
++                    o = o || {};
++                    if (o.name !== undefined) {
++                        let v = o.value;
++                        const u = user[o.name];
++                        if (u !== undefined) v = (u !== null && typeof u === 'object' && 'value' in u) ? u.value : u;
++                        if (kind === 'color' && typeof v === 'string') v = new Vec3(v);
++                        props[o.name] = v;
++                    }
++                    return builder;
++                };
++            }
++            ['addSlider', 'addCheckbox', 'addCombo', 'addText', 'addTextInput', 'addFile', 'addDirectory', 'addGroup']
++                .forEach(function (n) { builder[n] = add(n); });
++            builder.addColor = add('color');
++            builder.finish = function () { return props; };
++            return builder;
++        };
++    }
++
++    // ------------------------------------------------------------------ scripts
++    const scripts = [];
++    const VEC_PROPS = { origin: Vec3, scale: Vec3, angles: Vec3, color: Vec3 };
++
++    function getProp(layer, prop) {
++        if (VEC_PROPS[prop]) return layer[prop];
++        if (prop === 'alpha') return layer.alpha;
++        if (prop === 'visible') return layer.visible;
++        if (prop === 'text') return layer.text;
++        return layer.__r.extra[prop];
++    }
++    function setProp(layer, prop, v) {
++        if (v === undefined) return;
++        if (VEC_PROPS[prop]) { layer[prop] = v; return; }
++        if (prop === 'alpha') { layer.alpha = v; return; }
++        if (prop === 'visible') { layer.visible = v; return; }
++        if (prop === 'text') { layer.text = v; return; }
++        layer.__r.extra[prop] = v;
++    }
++
++    function fail(s, where, e) {
++        s.dead = true;
++        log('error', ['[' + s.name + '] ' + where + ': ' + (e && e.message ? e.message : e) + ' — script disabled']);
++    }
++
++    function call(s, fname, arg) {
++        const f = s.exp && s.exp[fname];
++        if (typeof f !== 'function' || s.dead) return undefined;
++        const t0 = Date.now();
++        let r;
++        try { r = f(arg); } catch (e) { fail(s, fname, e); return undefined; }
++        const dt = Date.now() - t0;
++        if (dt > 20) {
++            s.strikes++;
++            if (s.strikes > 5) { s.dead = true; log('warn', ['[' + s.name + '] too slow (' + dt + ' ms), script disabled']); }
++        } else if (s.strikes > 0) s.strikes -= 0.25;
++        return r;
++    }
++
++    const runtime = {
++        setup: function (list, orthoW, orthoH, userPropsJson) {
++            try {
++                const up = userPropsJson ? JSON.parse(userPropsJson) : {};
++                Object.keys(up).forEach(function (k) {
++                    const p = up[k];
++                    let v = (p !== null && typeof p === 'object' && 'value' in p) ? p.value : p;
++                    if (p && p.type === 'color' && typeof v === 'string') v = new Vec3(v);
++                    engine.userProperties[k] = v;
++                });
++            } catch (e) { log('warn', ['user properties: ' + e]); }
++            engine.canvasSize = new Vec2(orthoW, orthoH);
++            engine.screenResolution = new Vec2(orthoW, orthoH);
++            list.forEach(function (rec, i) {
++                rec.idx = i;
++                rec.dirty = !rec.visible; // hidden-at-start layers must be hidden now
++                rec.extra = {};
++                rec.init = { origin: rec.origin.slice(), scale: rec.scale.slice(), angles: rec.angles.slice(), alpha: rec.alpha, visible: rec.visible };
++                const l = new Layer(rec);
++                layers.push(l);
++                if (rec.name && !(rec.name in byName)) byName[rec.name] = l;
++                if (rec.id >= 0) byId[rec.id] = l;
++            });
++        },
++        addScript: function (layerIdx, prop, factory, userJson) {
++            const layer = layers[layerIdx];
++            const s = { layer: layer, prop: prop, exp: null, inited: false, dead: false, strikes: 0, name: (layer.name || ('#' + layer.id)) + '.' + prop };
++            try {
++                s.exp = factory(layer, layer, sceneObj, engine, input, shared, localStorage, consoleObj,
++                    makeCreateScriptProperties(userJson), WEMath, WEVector, WEColor, Vec2, Vec3, Vec4, Mat4, MediaPlaybackEvent) || {};
++            } catch (e) {
++                fail(s, 'load', e);
++            }
++            scripts.push(s);
++            return !s.dead;
++        },
++        frame: function (ft, rt, mx, my, inside) {
++            engine.frametime = ft;
++            engine.runtime = rt;
++            const d = new Date();
++            engine.timeOfDay = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
++            nowMs = rt * 1000;
++
++            const cw = engine.canvasSize.x, ch = engine.canvasSize.y;
++            const wx = mx * cw, wy = (1 - my) * ch;
++            input.cursorWorldPosition = new Vec3(wx, wy, 0);
++            input.cursorScreenPosition = new Vec2(mx * cw, my * ch);
++
++            // timers
++            Object.keys(timers).forEach(function (id) {
++                const t = timers[id];
++                if (!t || t.due > nowMs) return;
++                if (t.repeat) t.due = nowMs + Math.max(t.ms, 1); else delete timers[id];
++                try { t.fn(); } catch (e) { log('error', ['timer: ' + (e && e.message ? e.message : e)]); delete timers[id]; }
++            });
++
++            // init (first frame)
++            scripts.forEach(function (s) {
++                if (s.inited || s.dead) return;
++                s.inited = true;
++                setProp(s.layer, s.prop, call(s, 'init', getProp(s.layer, s.prop)));
++                if (s.exp && s.exp.scriptProperties && typeof s.exp.applyUserProperties === 'function')
++                    call(s, 'applyUserProperties', s.exp.scriptProperties);
++            });
++
++            // cursor enter / leave / move per layer
++            if (inside) {
++                scripts.forEach(function (s) {
++                    if (s.dead || !s.exp) return;
++                    const e = s.exp;
++                    if (!e.cursorEnter && !e.cursorLeave && !e.cursorMove) return;
++                    const b = s.layer.getBounds();
++                    const hit = wx >= b.min.x && wx <= b.max.x && wy >= b.min.y && wy <= b.max.y;
++                    const ev = { worldPosition: new Vec3(wx, wy, 0), screenPosition: new Vec2(mx * cw, my * ch), button: 0 };
++                    if (hit && !s.hover) { s.hover = true; call(s, 'cursorEnter', ev); }
++                    else if (!hit && s.hover) { s.hover = false; call(s, 'cursorLeave', ev); }
++                    if (hit) call(s, 'cursorMove', ev);
++                });
++            }
++
++            // update
++            for (let i = 0; i < scripts.length; i++) {
++                const s = scripts[i];
++                if (s.dead || !s.exp || typeof s.exp.update !== 'function') continue;
++                setProp(s.layer, s.prop, call(s, 'update', getProp(s.layer, s.prop)));
++            }
++
++            // collect changes
++            const out = [];
++            for (let i = 0; i < layers.length; i++) {
++                const r = layers[i].__r;
++                if (!r.dirty) continue;
++                r.dirty = false;
++                out.push(i, r.origin[0], r.origin[1], r.origin[2], r.scale[0], r.scale[1], r.scale[2],
++                    r.angles[0], r.angles[1], r.angles[2], r.color[0], r.color[1], r.color[2], r.alpha, r.visible ? 1 : 0);
++            }
++            const texts = [];
++            for (let i = 0; i < layers.length; i++) {
++                const r = layers[i].__r;
++                if (!r.textDirty) continue;
++                r.textDirty = false;
++                texts.push(r.id, r.text);
++            }
++            const l = logs.splice(0, logs.length);
++            return { changes: out, logs: l, texts: texts };
++        },
++        stats: function () {
++            let alive = 0;
++            scripts.forEach(function (s) { if (!s.dead) alive++; });
++            return { total: scripts.length, alive: alive };
++        },
++    };
++    return runtime;
++})()
+diff --git a/src/Script/SceneScriptRuntime.cpp b/src/Script/SceneScriptRuntime.cpp
+new file mode 100644
+index 0000000..159db6e
+--- /dev/null
++++ b/src/Script/SceneScriptRuntime.cpp
+@@ -0,0 +1,301 @@
++#include "SceneScriptRuntime.hpp"
++
++#include "Scene/Scene.h"
++#include "Interface/IShaderValueUpdater.h"
++#include "Utils/Logging.h"
++
++#include <QJSEngine>
++#include <QJSValue>
++#include <QRegularExpression>
++#include <QString>
++
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++
++using namespace wallpaper;
++
++namespace
++{
++const char* kPrelude =
++#include "ScenePrelude.inc"
++    ;
++
++constexpr double kRad2Deg = 180.0 / M_PI;
++constexpr double kDeg2Rad = M_PI / 180.0;
++
++int64_t NowMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++// Turn a SceneScript ES module into a factory function expression.
++QString WrapModule(const std::string& source) {
++    QString src = QString::fromStdString(source);
++    using RE    = QRegularExpression;
++    static const RE re_import_from(R"((^|\n)[ \t]*import\s+[\s\S]*?\bfrom\s*['"][^'"\n]*['"][ \t]*;?)");
++    static const RE re_import_bare(R"((^|\n)[ \t]*import\s*['"][^'"\n]*['"][ \t]*;?)");
++    static const RE re_export_default(R"(\bexport\s+default\s+)");
++    static const RE re_export_list(R"(\bexport\s*\{[^}]*\}\s*;?)");
++    static const RE re_export_decl(R"(\bexport\s+(?=(async\s+)?function\b|let\b|const\b|var\b|class\b))");
++    src.replace(re_import_from, "\\1");
++    src.replace(re_import_bare, "\\1");
++    src.replace(re_export_list, "");
++    src.replace(re_export_default, "var __default = ");
++    src.replace(re_export_decl, "");
++
++    static const char* exports[] = { "init",        "update",      "applyUserProperties",
++                                     "cursorEnter", "cursorLeave", "cursorMove",
++                                     "cursorDown",  "cursorUp",    "cursorClick",
++                                     "destroy" };
++    QString ret = "return {";
++    for (const char* e : exports) {
++        ret += QString("%1: (typeof %1 === 'function' ? %1 : undefined),").arg(e);
++    }
++    ret += "scriptProperties: (typeof scriptProperties !== 'undefined' ? scriptProperties : undefined)};";
++
++    return "(function (thisLayer, thisObject, thisScene, engine, input, shared, localStorage, "
++           "console, createScriptProperties, WEMath, WEVector, WEColor, Vec2, Vec3, Vec4, Mat4, "
++           "MediaPlaybackEvent) {\n" +
++           src + "\n;" + ret + "\n})";
++}
++
++QJSValue ToArray(QJSEngine& eng, const float* v, int n, double mul = 1.0) {
++    QJSValue a = eng.newArray((uint)n);
++    for (int i = 0; i < n; i++) a.setProperty((quint32)i, v[i] * mul);
++    return a;
++}
++
++class SceneScriptRuntime final : public ISceneScriptRuntime {
++public:
++    explicit SceneScriptRuntime(Scene& scene): m_scene(scene) {}
++
++    ~SceneScriptRuntime() override {
++        {
++            std::lock_guard lk(m_mtx);
++            m_quit = true;
++        }
++        m_cv.notify_all();
++        if (m_watchdog.joinable()) m_watchdog.join();
++    }
++
++    bool Init() {
++        m_engine   = std::make_unique<QJSEngine>();
++        m_watchdog = std::thread([this]() { WatchdogLoop(); });
++        // module top-level code runs during init, guard it as well
++        m_call_start.store(NowMs());
++        bool ok_init = InitScripts();
++        m_call_start.store(0);
++        if (m_interrupted.load()) {
++            LOG_ERROR("scenescript: a script hung while loading, scripts disabled");
++            return false;
++        }
++        return ok_init;
++    }
++
++    bool InitScripts() {
++        m_runtime = m_engine->evaluate(QString::fromUtf8(kPrelude), "scenescript-prelude.js");
++        if (m_runtime.isError() || ! m_runtime.isObject()) {
++            LOG_ERROR("scenescript: prelude failed: %s", m_runtime.toString().toStdString().c_str());
++            return false;
++        }
++
++        auto&    layers = m_scene.scriptLayers;
++        QJSValue list   = m_engine->newArray((uint)layers.size());
++        for (usize i = 0; i < layers.size(); i++) {
++            const auto& l = layers[i];
++            QJSValue    r = m_engine->newObject();
++            r.setProperty("id", l.id);
++            r.setProperty("parentId", l.parentId);
++            r.setProperty("name", QString::fromStdString(l.name));
++            r.setProperty("kind", QString::fromStdString(l.kind));
++            r.setProperty("origin", ToArray(*m_engine, l.origin.data(), 3));
++            r.setProperty("scale", ToArray(*m_engine, l.scale.data(), 3));
++            r.setProperty("angles", ToArray(*m_engine, l.angles.data(), 3, kRad2Deg));
++            r.setProperty("color", ToArray(*m_engine, l.color.data(), 3));
++            r.setProperty("size", ToArray(*m_engine, l.size.data(), 2));
++            r.setProperty("alpha", l.alpha);
++            r.setProperty("visible", l.visible);
++            r.setProperty("text", QString::fromStdString(l.text));
++            list.setProperty((quint32)i, r);
++        }
++        float w = m_scene.activeCamera ? (float)m_scene.activeCamera->Width() : (float)m_scene.ortho[0];
++        float h = m_scene.activeCamera ? (float)m_scene.activeCamera->Height() : (float)m_scene.ortho[1];
++        m_runtime.property("setup").callWithInstance(
++            m_runtime, { list, w, h, QString::fromStdString(m_scene.userPropertiesJson) });
++
++        QJSValue addScript = m_runtime.property("addScript");
++        int      ok = 0, total = 0;
++        for (usize i = 0; i < layers.size(); i++) {
++            for (const auto& b : layers[i].bindings) {
++                total++;
++                QJSValue factory = m_engine->evaluate(
++                    WrapModule(b.source),
++                    QString("%1.%2.js").arg(QString::fromStdString(layers[i].name),
++                                            QString::fromStdString(b.property)));
++                if (factory.isError() || ! factory.isCallable()) {
++                    LOG_ERROR("scenescript: '%s.%s' does not compile: %s",
++                              layers[i].name.c_str(),
++                              b.property.c_str(),
++                              factory.toString().toStdString().c_str());
++                    continue;
++                }
++                QJSValue r = addScript.callWithInstance(
++                    m_runtime,
++                    { (int)i,
++                      QString::fromStdString(b.property),
++                      factory,
++                      QString::fromStdString(b.scriptProperties) });
++                if (r.toBool()) ok++;
++            }
++        }
++        m_frame = m_runtime.property("frame");
++        LOG_INFO("scenescript: %d of %d scripts loaded", ok, total);
++        return ok > 0;
++    }
++
++    void Frame(double frametime, double runtime, std::array<float, 2> mouse) override {
++        if (m_dead) return;
++        bool inside = mouse[0] >= 0.0f && mouse[0] <= 1.0f && mouse[1] >= 0.0f && mouse[1] <= 1.0f;
++
++        m_call_start.store(NowMs());
++        QJSValue res = m_frame.callWithInstance(
++            m_runtime,
++            { frametime, runtime, (double)mouse[0], (double)mouse[1], inside });
++        m_call_start.store(0);
++
++        if (m_interrupted.load()) {
++            LOG_ERROR("scenescript: a script hung for more than 2 s, scripts disabled for this "
++                      "wallpaper");
++            m_dead = true;
++            return;
++        }
++        if (res.isError()) {
++            if (++m_errors > 10) {
++                LOG_ERROR("scenescript: runtime error, scripts disabled: %s",
++                          res.toString().toStdString().c_str());
++                m_dead = true;
++            }
++            return;
++        }
++        DrainLogs(res.property("logs"));
++        static const bool no_apply = qEnvironmentVariableIsSet("WE_SCRIPTS_NOAPPLY");
++        if (! no_apply) Apply(res.property("changes"));
++        const QJSValue texts = res.property("texts");
++        if (texts.isArray()) {
++            const int n = texts.property("length").toInt();
++            for (int i = 0; i + 1 < n; i += 2)
++                m_text_changes.emplace_back(texts.property((quint32)i).toInt(),
++                                            texts.property((quint32)(i + 1)).toString().toStdString());
++        }
++    }
++
++    std::vector<std::pair<int, std::string>> TakeTextChanges() override {
++        return std::exchange(m_text_changes, {});
++    }
++
++private:
++    void DrainLogs(const QJSValue& logs) {
++        if (! logs.isArray()) return;
++        int n = logs.property("length").toInt();
++        for (int i = 0; i < n; i++) {
++            if (m_logged >= 300) return;
++            m_logged++;
++            LOG_INFO("scenescript: %s", logs.property((quint32)i).toString().toStdString().c_str());
++        }
++    }
++
++    void Apply(const QJSValue& changes) {
++        if (! changes.isArray()) return;
++        constexpr int stride = 15;
++        int           n      = changes.property("length").toInt();
++        auto*         updater = m_scene.shaderValueUpdater.get();
++        auto&         layers  = m_scene.scriptLayers;
++        for (int base = 0; base + stride <= n; base += stride) {
++            float v[stride];
++            for (int k = 0; k < stride; k++)
++                v[k] = (float)changes.property((quint32)(base + k)).toNumber();
++            int idx = (int)v[0];
++            if (idx < 0 || (usize)idx >= layers.size()) continue;
++            auto& l = layers[(usize)idx];
++            for (int k = 0; k < 3; k++) {
++                if (std::isfinite(v[1 + k])) l.origin[(usize)k] = v[1 + k];
++                if (std::isfinite(v[4 + k])) l.scale[(usize)k] = v[4 + k];
++                if (std::isfinite(v[7 + k])) l.angles[(usize)k] = (float)(v[7 + k] * kDeg2Rad);
++                if (std::isfinite(v[10 + k])) l.color[(usize)k] = v[10 + k];
++            }
++            if (std::isfinite(v[13])) l.alpha = v[13];
++            l.visible = v[14] > 0.5f;
++            static int dumped = 0;
++            if (qEnvironmentVariableIsSet("WE_SCRIPTS_DUMP") && dumped < 25) {
++                dumped++;
++                LOG_INFO("scenescript-dump %s kind=%s node=%d o=(%.1f %.1f %.1f) s=(%.2f %.2f %.2f) a=(%.1f %.1f %.1f) "
++                         "c=(%.2f %.2f %.2f) alpha=%.2f vis=%d off=(%.1f %.1f) raw=%g %g %g",
++                         l.name.c_str(), l.kind.c_str(), l.transNode ? 1 : 0,
++                         l.origin[0], l.origin[1], l.origin[2], l.scale[0], l.scale[1], l.scale[2],
++                         l.angles[0], l.angles[1], l.angles[2], l.color[0], l.color[1], l.color[2],
++                         l.alpha, (int)l.visible, l.translateOffset[0], l.translateOffset[1],
++                         v[1], v[2], v[3]);
++            }
++
++            static const QString dbg = qEnvironmentVariable("WE_SCRIPTS_APPLY", "tsrc");
++            if (l.transNode != nullptr && dbg.contains('t')) {
++                l.transNode->SetTranslate({ l.origin[0] + l.translateOffset[0],
++                                            l.origin[1] + l.translateOffset[1],
++                                            l.origin[2] + l.translateOffset[2] });
++                l.transNode->SetScale({ l.scale[0], l.scale[1], l.scale[2] });
++                l.transNode->SetRotation({ l.angles[0], l.angles[1], l.angles[2] });
++            }
++            for (auto* node : l.allNodes) node->SetVisible(l.visible);
++            if (updater != nullptr && dbg.contains('c')) {
++                std::array<float, 4> rgba { l.color[0], l.color[1], l.color[2], l.alpha };
++                for (auto* node : l.matNodes) updater->SetColorOverride(node, rgba);
++            }
++        }
++    }
++
++    void WatchdogLoop() {
++        std::unique_lock lk(m_mtx);
++        while (! m_quit) {
++            m_cv.wait_for(lk, std::chrono::milliseconds(250));
++            int64_t start = m_call_start.load();
++            if (start != 0 && NowMs() - start > 2000 && ! m_interrupted.load()) {
++                m_interrupted.store(true);
++                m_engine->setInterrupted(true);
++            }
++        }
++    }
++
++    Scene&                     m_scene;
++    std::unique_ptr<QJSEngine> m_engine;
++    QJSValue                   m_runtime;
++    QJSValue                   m_frame;
++    bool                       m_dead { false };
++    int                        m_errors { 0 };
++    int                        m_logged { 0 };
++    std::vector<std::pair<int, std::string>> m_text_changes;
++
++    std::thread             m_watchdog;
++    std::mutex              m_mtx;
++    std::condition_variable m_cv;
++    bool                    m_quit { false };
++    std::atomic<int64_t>    m_call_start { 0 };
++    std::atomic<bool>       m_interrupted { false };
++};
++} // namespace
++
++std::unique_ptr<ISceneScriptRuntime> wallpaper::CreateSceneScriptRuntime(Scene& scene) {
++    if (! scene.scriptsEnabled || scene.scriptLayers.empty()) return nullptr;
++    try {
++        auto rt = std::make_unique<SceneScriptRuntime>(scene);
++        if (! rt->Init()) return nullptr;
++        return rt;
++    } catch (const std::exception& e) {
++        LOG_ERROR("scenescript: failed to start: %s", e.what());
++        return nullptr;
++    }
++}
+diff --git a/src/Script/SceneScriptRuntime.hpp b/src/Script/SceneScriptRuntime.hpp
+new file mode 100644
+index 0000000..906419a
+--- /dev/null
++++ b/src/Script/SceneScriptRuntime.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++// Experimental SceneScript compatibility layer.
++// Runs the JavaScript attached to scene layer properties (origin, scale, angles,
++// alpha, color, visible) and applies the results to the scene every frame.
++#include <array>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace wallpaper
++{
++class Scene;
++
++class ISceneScriptRuntime {
++public:
++    virtual ~ISceneScriptRuntime() = default;
++    // frametime / runtime in seconds; mouse in normalized window coords (0..1, y down)
++    virtual void Frame(double frametime, double runtime, std::array<float, 2> mouse) = 0;
++    // texts changed by scripts since the last call: (object id, new text)
++    virtual std::vector<std::pair<int, std::string>> TakeTextChanges() = 0;
++};
++
++// Must be called (and the result used and destroyed) on the render thread.
++// Returns nullptr when the scene has no scripts or the engine failed to start.
++std::unique_ptr<ISceneScriptRuntime> CreateSceneScriptRuntime(Scene& scene);
++} // namespace wallpaper
+diff --git a/src/Text/TextLayers.cpp b/src/Text/TextLayers.cpp
+new file mode 100644
+index 0000000..f43b826
+--- /dev/null
++++ b/src/Text/TextLayers.cpp
+@@ -0,0 +1,301 @@
++#include "TextLayers.hpp"
++
++#include "Fs/Fs.h"
++#include "Fs/MemBinaryStream.h"
++#include "Fs/VFS.h"
++#include "Utils/Logging.h"
++
++#include <QFont>
++#include <QFontDatabase>
++#include <QFontMetricsF>
++#include <QGuiApplication>
++#include <QImage>
++#include <QPainter>
++#include <QString>
++#include <QStringList>
++#include <QTextOption>
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <sstream>
++
++using namespace wallpaper;
++
++namespace
++{
++// Wallpaper Engine lays text out at 192 dpi: pixel size = point size * 192 / 72
++constexpr float kPointToPixel = 192.0f / 72.0f;
++
++// ------------------------------------------------------------------ in-memory fs
++class MemFs final : public fs::Fs {
++public:
++    void Add(const std::string& path, std::vector<uint8_t> data) { m_files[path] = std::move(data); }
++    bool Contains(std::string_view path) const override {
++        return m_files.count(std::string(path)) > 0;
++    }
++    std::shared_ptr<fs::IBinaryStream> Open(std::string_view path) override {
++        auto it = m_files.find(std::string(path));
++        if (it == m_files.end()) return nullptr;
++        auto copy = it->second;
++        return std::make_shared<fs::MemBinaryStream>(std::move(copy));
++    }
++    std::shared_ptr<fs::IBinaryStreamW> OpenW(std::string_view) override { return nullptr; }
++
++private:
++    std::map<std::string, std::vector<uint8_t>> m_files;
++};
++
++// ------------------------------------------------------------------ json helpers
++const nlohmann::json* Val(const nlohmann::json& o, const char* key) {
++    if (! o.contains(key)) return nullptr;
++    const auto& v = o.at(key);
++    if (v.is_object()) return v.contains("value") ? &v.at("value") : nullptr;
++    return &v;
++}
++float NumOf(const nlohmann::json& o, const char* key, float def) {
++    auto* v = Val(o, key);
++    if (! v) return def;
++    if (v->is_number()) return v->get<float>();
++    if (v->is_string()) {
++        try {
++            return std::stof(v->get<std::string>());
++        } catch (...) {
++        }
++    }
++    return def;
++}
++bool BoolOf(const nlohmann::json& o, const char* key, bool def) {
++    auto* v = Val(o, key);
++    return (v && v->is_boolean()) ? v->get<bool>() : def;
++}
++std::string StrOf(const nlohmann::json& o, const char* key, const std::string& def = {}) {
++    auto* v = Val(o, key);
++    return (v && v->is_string()) ? v->get<std::string>() : def;
++}
++void VecOf(const nlohmann::json& o, const char* key, float* out, int n) {
++    auto* v = Val(o, key);
++    if (! v || ! v->is_string()) return;
++    std::istringstream ss(v->get<std::string>());
++    for (int i = 0; i < n; i++) {
++        float f;
++        if (ss >> f) out[i] = f;
++    }
++}
++
++// ------------------------------------------------------------------ fonts
++std::string ResolveFont(const std::string& font, fs::VFS& vfs) {
++    static std::mutex                         mtx;
++    static std::map<std::string, std::string> cache; // font path -> family
++    std::lock_guard                           lk(mtx);
++    if (auto it = cache.find(font); it != cache.end()) return it->second;
++
++    std::string family;
++    const std::string sys_prefix = "systemfont_";
++    if (font.rfind(sys_prefix, 0) == 0) {
++        static const std::map<std::string, std::string> known {
++            { "arial", "Arial" },
++            { "segoeui", "Segoe UI" },
++            { "timesnewroman", "Times New Roman" },
++            { "couriernew", "Courier New" },
++            { "verdana", "Verdana" },
++            { "tahoma", "Tahoma" },
++            { "consolas", "Consolas" },
++            { "impact", "Impact" },
++            { "georgia", "Georgia" },
++            { "comicsansms", "Comic Sans MS" },
++            { "trebuchetms", "Trebuchet MS" },
++        };
++        std::string key = font.substr(sys_prefix.size());
++        auto        it  = known.find(key);
++        family          = it != known.end() ? it->second : key;
++    } else if (! font.empty()) {
++        if (auto f = vfs.Open("/assets/" + font); f) {
++            QByteArray data((qsizetype)f->Size(), 0);
++            f->Read(data.data(), (usize)data.size());
++            int id = QFontDatabase::addApplicationFontFromData(data);
++            if (id >= 0) {
++                auto fams = QFontDatabase::applicationFontFamilies(id);
++                if (! fams.isEmpty()) family = fams.first().toStdString();
++            }
++        }
++        if (family.empty()) LOG_ERROR("text: font \"%s\" could not be loaded", font.c_str());
++    }
++    if (family.empty()) family = "Sans Serif";
++    cache[font] = family;
++    return family;
++}
++
++// ------------------------------------------------------------------ .tex writer
++void PutI32(std::vector<uint8_t>& b, int32_t v) {
++    uint8_t c[4];
++    std::memcpy(c, &v, 4);
++    b.insert(b.end(), c, c + 4);
++}
++void PutTag(std::vector<uint8_t>& b, const char* tag) { b.insert(b.end(), tag, tag + 9); } // 8 chars + \0
++
++std::vector<uint8_t> MakeTex(int32_t w, int32_t h, const std::vector<uint8_t>& rgba) {
++    std::vector<uint8_t> b;
++    b.reserve(rgba.size() + 128);
++    PutTag(b, "TEXV0005");
++    PutTag(b, "TEXI0001");
++    PutI32(b, 0);     // RGBA8888
++    PutI32(b, 1 << 1); // clampUVs
++    PutI32(b, w);     // texture size
++    PutI32(b, h);
++    PutI32(b, w); // image size inside the texture
++    PutI32(b, h);
++    PutI32(b, 0); // unknown
++    PutTag(b, "TEXB0001");
++    PutI32(b, 1); // image count
++    PutI32(b, 1); // mipmap count
++    PutI32(b, w);
++    PutI32(b, h);
++    PutI32(b, (int32_t)rgba.size());
++    b.insert(b.end(), rgba.begin(), rgba.end());
++    return b;
++}
++
++std::vector<uint8_t> ToBytes(const std::string& s) { return std::vector<uint8_t>(s.begin(), s.end()); }
++
++} // namespace
++
++std::vector<uint8_t> wallpaper::RenderTextPixels(const TextLayerSpec& t) {
++    const int w = std::max(1, t.width), h = std::max(1, t.height);
++    QImage    img(w, h, QImage::Format_RGBA8888);
++    auto      to8 = [](float v) { return (int)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
++    img.fill(t.opaqueBackground ? QColor(to8(t.backgroundColor[0]),
++                                         to8(t.backgroundColor[1]),
++                                         to8(t.backgroundColor[2]),
++                                         255)
++                                : QColor(255, 255, 255, 0));
++    if (QGuiApplication::instance() != nullptr && ! t.text.empty()) {
++        QPainter p(&img);
++        p.setRenderHint(QPainter::TextAntialiasing);
++        p.setRenderHint(QPainter::Antialiasing);
++        QFont font(QString::fromStdString(t.fontFamily));
++        font.setPixelSize(std::max(1, (int)std::lround(t.pixelSize)));
++        font.setHintingPreference(QFont::PreferNoHinting);
++        p.setFont(font);
++        // with an opaque background the colour is baked in, otherwise the layer colour tints white text
++        p.setPen(t.opaqueBackground
++                     ? QColor(to8(t.textColor[0]), to8(t.textColor[1]), to8(t.textColor[2]))
++                     : QColor(255, 255, 255));
++
++        QString text = QString::fromStdString(t.text);
++        text.replace("\r\n", "\n");
++        if (t.maxRows > 0) {
++            QStringList lines = text.split('\n');
++            if (lines.size() > t.maxRows) {
++                lines = lines.mid(0, t.maxRows);
++                if (t.ellipsis) lines.last() += QStringLiteral("…");
++            }
++            text = lines.join('\n');
++        }
++
++        QTextOption opt;
++        Qt::Alignment al = t.halign == 1 ? Qt::AlignHCenter : (t.halign == 2 ? Qt::AlignRight : Qt::AlignLeft);
++        al |= t.valign == 1 ? Qt::AlignVCenter : (t.valign == 2 ? Qt::AlignBottom : Qt::AlignTop);
++        opt.setAlignment(al);
++        opt.setWrapMode(t.wrap ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
++        QRectF area(t.padding, t.padding, w - 2.0 * t.padding, h - 2.0 * t.padding);
++        if (area.width() <= 1 || area.height() <= 1) area = QRectF(0, 0, w, h);
++        p.drawText(area, text, opt);
++        p.end();
++    }
++    std::vector<uint8_t> out((usize)w * (usize)h * 4);
++    for (int y = 0; y < h; y++)
++        std::memcpy(out.data() + (usize)y * (usize)w * 4, img.constScanLine(y), (usize)w * 4);
++    return out;
++}
++
++std::unordered_map<int32_t, TextLayerSpec> wallpaper::InjectTextLayers(nlohmann::json& objects,
++                                                                      fs::VFS&        vfs) {
++    std::unordered_map<int32_t, TextLayerSpec> specs;
++    if (! objects.is_array()) return specs;
++    if (QGuiApplication::instance() == nullptr) {
++        LOG_INFO("text: no QGuiApplication, text layers are not drawn");
++        return specs;
++    }
++    auto memfs = std::make_unique<MemFs>();
++    int  made  = 0;
++
++    for (auto& obj : objects) {
++        if (! obj.is_object() || ! obj.contains("text") || obj.contains("image")) continue;
++        if (! obj.contains("id") || ! obj.at("id").is_number()) continue;
++        try {
++            TextLayerSpec t;
++            t.id      = obj.at("id").get<int32_t>();
++            t.texName = "__wekde_text_" + std::to_string(t.id);
++            t.text    = StrOf(obj, "text");
++
++            float size[2] { 0.0f, 0.0f };
++            VecOf(obj, "size", size, 2);
++            t.padding    = NumOf(obj, "padding", 0.0f);
++            t.pixelSize  = NumOf(obj, "pointsize", 32.0f) * kPointToPixel;
++            t.fontFamily = ResolveFont(StrOf(obj, "font"), vfs);
++
++            const std::string ha = StrOf(obj, "horizontalalign", "center");
++            const std::string va = StrOf(obj, "verticalalign", "center");
++            t.halign = ha == "left" ? 0 : (ha == "right" ? 2 : 1);
++            t.valign = va == "top" ? 0 : (va == "bottom" ? 2 : 1);
++            t.wrap   = BoolOf(obj, "limitwidth", false);
++            if (BoolOf(obj, "limitrows", false)) t.maxRows = (int)NumOf(obj, "maxrows", 0.0f);
++            t.ellipsis = BoolOf(obj, "limituseellipsis", false);
++
++            t.opaqueBackground = BoolOf(obj, "opaquebackground", false);
++            VecOf(obj, "color", t.textColor, 3);
++            VecOf(obj, "backgroundcolor", t.backgroundColor, 3);
++            float bright = NumOf(obj, "backgroundbrightness", 1.0f);
++            for (auto& c : t.backgroundColor) c *= bright;
++
++            // a box without size grows to fit the text
++            if (size[0] < 1.0f || size[1] < 1.0f) {
++                QFont f(QString::fromStdString(t.fontFamily));
++                f.setPixelSize(std::max(1, (int)std::lround(t.pixelSize)));
++                QFontMetricsF fm(f);
++                QRectF        br = fm.boundingRect(QRectF(0, 0, 1e6, 1e6), Qt::AlignLeft | Qt::AlignTop,
++                                            QString::fromStdString(t.text));
++                size[0] = (float)br.width() + 2 * t.padding;
++                size[1] = (float)br.height() + 2 * t.padding;
++            }
++            t.width  = std::clamp((int)std::ceil(size[0]), 1, 8192);
++            t.height = std::clamp((int)std::ceil(size[1]), 1, 8192);
++
++            auto pixels = RenderTextPixels(t);
++            memfs->Add("/materials/" + t.texName + ".tex", MakeTex(t.width, t.height, pixels));
++
++            nlohmann::json mat = {
++                { "passes",
++                  nlohmann::json::array({ {
++                      { "blending", "translucent" },
++                      { "combos", nlohmann::json::object() },
++                      { "cullmode", "nocull" },
++                      { "depthtest", "disabled" },
++                      { "depthwrite", "disabled" },
++                      { "shader", "genericimage2" },
++                      { "textures", nlohmann::json::array({ t.texName }) },
++                  } }) }
++            };
++            memfs->Add("/materials/" + t.texName + ".json", ToBytes(mat.dump()));
++            nlohmann::json model = { { "material", "materials/" + t.texName + ".json" } };
++            memfs->Add("/models/" + t.texName + ".json", ToBytes(model.dump()));
++
++            // the object becomes an image of the text box
++            obj["image"] = "models/" + t.texName + ".json";
++            obj["size"]  = std::to_string(t.width) + " " + std::to_string(t.height);
++            if (t.opaqueBackground) obj["color"] = "1 1 1";
++            specs[t.id] = std::move(t);
++            made++;
++        } catch (const std::exception& e) {
++            LOG_ERROR("text: layer skipped: %s", e.what());
++        }
++    }
++    if (made > 0) {
++        vfs.Mount("/assets", std::move(memfs), "wekde-text");
++        LOG_INFO("text: %d text layers prepared", made);
++    }
++    return specs;
++}
+diff --git a/src/Text/TextLayers.hpp b/src/Text/TextLayers.hpp
+new file mode 100644
+index 0000000..9930fab
+--- /dev/null
++++ b/src/Text/TextLayers.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++// Text layer support: Wallpaper Engine "text" objects are turned into ordinary image
++// objects whose model, material and texture are generated in memory. The text is
++// rasterised with Qt (fonts from the wallpaper package or system fonts).
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <nlohmann/json.hpp>
++
++namespace wallpaper
++{
++namespace fs
++{
++class VFS;
++}
++
++// Everything needed to draw one text layer again (e.g. when a script changes it).
++struct TextLayerSpec {
++    int32_t     id { -1 };
++    std::string texName;      // texture name used by the generated material
++    std::string fontFamily;   // resolved Qt font family
++    float       pixelSize { 32.0f };
++    int32_t     width { 0 }, height { 0 };
++    float       padding { 0.0f };
++    int         halign { 0 }; // 0 left, 1 center, 2 right
++    int         valign { 0 }; // 0 top, 1 center, 2 bottom
++    bool        wrap { false };
++    int         maxRows { 0 }; // 0 = unlimited
++    bool        ellipsis { false };
++    bool        opaqueBackground { false };
++    float       textColor[3] { 1.0f, 1.0f, 1.0f };
++    float       backgroundColor[3] { 0.0f, 0.0f, 0.0f };
++    std::string text;
++};
++
++// Rasterise a text layer into straight-alpha RGBA8 pixels (width * height * 4).
++std::vector<uint8_t> RenderTextPixels(const TextLayerSpec&);
++
++// Convert every text object in `objects` into an image object backed by generated
++// files mounted at /assets in `vfs`. Returns the specs by object id.
++std::unordered_map<int32_t, TextLayerSpec> InjectTextLayers(nlohmann::json& objects, fs::VFS& vfs);
++
++} // namespace wallpaper
+diff --git a/src/Vulkan/Shader.cpp b/src/Vulkan/Shader.cpp
+index e91ed11..ff91409 100644
+--- a/src/Vulkan/Shader.cpp
++++ b/src/Vulkan/Shader.cpp
+@@ -1,3 +1,7 @@
++#include <algorithm>
++#include <map>
++#include <set>
++#include <regex>
+ #include "Shader.hpp"
+ 
+ #include <cassert>
+@@ -88,6 +92,335 @@ getTargetVersion(glslang::EShTargetClientVersion ClientVersion) {
+     return TargetVersion;
+ }
+ 
++// ---------------------------------------------------------------------------------------
++// Wallpaper Engine writes its shaders for an HLSL translator, which accepts implicit
++// conversions GLSL rejects (vec3 v = 0.5; float % int; bool * float; vec4 -> vec3 ...).
++// When glslang reports one of those errors we patch the reported line and try again.
++namespace
++{
++std::vector<std::string> SplitLines(const std::string& s) {
++    std::vector<std::string> out;
++    std::string              cur;
++    for (char c : s) {
++        if (c == '\n') {
++            out.push_back(cur);
++            cur.clear();
++        } else
++            cur += c;
++    }
++    out.push_back(cur);
++    return out;
++}
++std::string JoinLines(const std::vector<std::string>& v) {
++    std::string s;
++    for (usize i = 0; i < v.size(); i++) {
++        if (i) s += '\n';
++        s += v[i];
++    }
++    return s;
++}
++// position of the assignment '=' (not ==, <=, >=, !=), and the end of the statement
++bool FindAssignment(const std::string& line, usize& eq, usize& end) {
++    for (usize i = 0; i < line.size(); i++) {
++        if (line[i] != '=') continue;
++        char p = i > 0 ? line[i - 1] : ' ';
++        char n = i + 1 < line.size() ? line[i + 1] : ' ';
++        if (n == '=' || p == '=' || p == '<' || p == '>' || p == '!') {
++            if (n == '=') i++;
++            continue;
++        }
++        eq  = (p == '+' || p == '-' || p == '*' || p == '/') ? i : i;
++        end = line.find(';', i);
++        if (end == std::string::npos) end = line.size();
++        return true;
++    }
++    return false;
++}
++bool WrapRhs(std::string& line, const std::string& pre, const std::string& post) {
++    usize eq, end;
++    if (! FindAssignment(line, eq, end)) return false;
++    std::string rhs = line.substr(eq + 1, end - eq - 1);
++    if (rhs.find_first_not_of(" \t") == std::string::npos) return false;
++    line = line.substr(0, eq + 1) + " " + pre + "(" + rhs + ")" + post + line.substr(end);
++    return true;
++}
++std::string VecType(int n) { return n == 1 ? "float" : "vec" + std::to_string(n); }
++
++// max(0.0, v) / min(1.0, v): GLSL only has max(vecN, float), so put the literal last
++bool SwapLiteralFirstArg(std::string& line, const std::string& fn) {
++    static const std::regex re_lit(R"(^\s*-?\d*\.?\d+(?:[eE][-+]?\d+)?f?\s*$)");
++    usize search = 0;
++    while (true) {
++        usize p = line.find(fn + "(", search);
++        if (p == std::string::npos) return false;
++        if (p > 0 && (std::isalnum((unsigned char)line[p - 1]) || line[p - 1] == '_')) {
++            search = p + 1;
++            continue;
++        }
++        usize open = p + fn.size(), i = open + 1, comma = std::string::npos;
++        int   depth = 0;
++        for (; i < line.size(); i++) {
++            char c = line[i];
++            if (c == '(') depth++;
++            else if (c == ')') {
++                if (depth == 0) break;
++                depth--;
++            } else if (c == ',' && depth == 0 && comma == std::string::npos)
++                comma = i;
++        }
++        if (i >= line.size() || comma == std::string::npos) return false;
++        std::string a = line.substr(open + 1, comma - open - 1);
++        std::string b = line.substr(comma + 1, i - comma - 1);
++        if (std::regex_match(a, re_lit)) {
++            line = line.substr(0, open + 1) + b + ", " + a + line.substr(i);
++            return true;
++        }
++        search = i;
++    }
++}
++
++// wrap the right-hand side of every assignment on the line (several statements per line)
++bool WrapAllRhs(std::string& line, const std::string& pre) {
++    std::string out, seg;
++    bool        any = false;
++    for (usize i = 0; i <= line.size(); i++) {
++        if (i == line.size() || line[i] == ';') {
++            std::string piece = seg;
++            if (WrapRhs(piece, pre, "")) any = true;
++            out += piece;
++            if (i < line.size()) out += ';';
++            seg.clear();
++        } else
++            seg += line[i];
++    }
++    if (any) line = out;
++    return any;
++}
++
++// first identifier in `line` (after the assignment, if any) that is a variable, not a call
++// and has no swizzle yet; append `.xy` / `.xyz` to it
++bool SwizzleFirstVar(std::string& line, int comps) {
++    static const std::regex re_id(R"(\b([A-Za-z_]\w*)\b)");
++    static const std::set<std::string> kw { "float", "vec2", "vec3", "vec4", "int", "uint", "bool",
++                                            "return", "const", "uniform", "in", "out" };
++    usize eq, end, start = 0;
++    if (FindAssignment(line, eq, end)) start = eq + 1;
++    std::string tail = line.substr(start);
++    for (std::sregex_iterator it(tail.begin(), tail.end(), re_id), e; it != e; ++it) {
++        std::string id  = (*it)[1].str();
++        usize       pos = start + (usize)it->position(1) + id.size();
++        if (kw.count(id) || std::isdigit((unsigned char)id[0])) continue;
++        usize nx = line.find_first_not_of(" \t", pos);
++        if (nx != std::string::npos && (line[nx] == '(' || line[nx] == '.')) continue;
++        line.insert(pos, std::string(".") + std::string("xyzw").substr(0, (usize)comps));
++        return true;
++    }
++    return false;
++}
++
++// "v_TexCoord.x += ..." on a shader input: work on a local copy inside main()
++bool CopyInputToLocal(std::vector<std::string>& lines, const std::string& name) {
++    static const std::regex re_main(R"(\bvoid\s+main\s*\()");
++    std::regex re_decl("\\b(?:varying|in)\\s+(?:highp\\s+|mediump\\s+|lowp\\s+)?(vec[234]|float)\\s+" + name + "\\b");
++    std::string type;
++    int         main_line = -1;
++    for (usize i = 0; i < lines.size(); i++) {
++        std::smatch m;
++        if (type.empty() && std::regex_search(lines[i], m, re_decl)) type = m[1].str();
++        if (std::regex_search(lines[i], re_main)) main_line = (int)i;
++    }
++    if (type.empty() || main_line < 0) return false;
++    // opening brace of main
++    int brace = -1;
++    for (usize i = (usize)main_line; i < lines.size() && brace < 0; i++)
++        if (lines[i].find('{') != std::string::npos) brace = (int)i;
++    if (brace < 0) return false;
++    std::regex re_use("\\b" + name + "\\b");
++    for (usize i = (usize)brace + 1; i < lines.size(); i++)
++        lines[i] = std::regex_replace(lines[i], re_use, "we_" + name);
++    auto& bl  = lines[(usize)brace];
++    usize pos = bl.find('{');
++    bl.insert(pos + 1, " " + type + " we_" + name + " = " + name + ";");
++    return true;
++}
++
++// apply fixes for the errors in `log`; returns false when nothing could be changed
++bool RepairGlsl(std::string& src, const std::string& log, std::string& applied) {
++    static const std::regex re_err(R"(ERROR: \d+:(\d+): '([^']*)' :\s*(.*))");
++    static const std::regex re_to_vec(
++        R"(cannot convert from ' (?:const|temp|uniform|global)[a-z ]*(float|int|uint|bool)' to ' temp[a-z ]* (\d)-component vector)");
++    static const std::regex re_vec_to_vec(
++        R"(cannot convert from ' [a-z ]*(\d)-component vector of float' to ' temp[a-z ]* (\d)-component vector of float')");
++    static const std::regex re_vec_to_float(
++        R"(cannot convert from ' [a-z ]*(\d)-component vector of float' to ' temp[a-z ]* float')");
++    static const std::regex re_to_int(R"(cannot convert from ' [a-z ]*float' to ' temp[a-z ]* (int|uint)')");
++    static const std::regex re_bool_to_float(R"(cannot convert from ' temp bool' to ' temp[a-z ]* (float|int|uint)')");
++    static const std::regex re_mod(R"(([\w.\[\]]+|\([^()]*\))\s*%\s*([\w.\[\]]+|\([^()]*\)))");
++    static const std::regex re_cmp(R"(\(([^()]*(?:<=|>=|==|!=|<|>)[^()]*)\))");
++
++    auto lines   = SplitLines(src);
++    bool changed = false;
++    std::sregex_iterator it(log.begin(), log.end(), re_err), endit;
++    std::set<int> done;
++    for (; it != endit; ++it) {
++        int         ln  = std::stoi((*it)[1].str()) - 1;
++        std::string tok = (*it)[2].str();
++        std::string msg = (*it)[3].str();
++        if (ln < 0 || ln >= (int)lines.size() || done.count(ln)) continue;
++        std::string& line = lines[(usize)ln];
++        std::smatch  m;
++        bool         ok = false;
++        static const std::regex re_ops(
++            R"(left-hand operand of type '[a-z ]*?(\d)-component vector of float' and a right operand of type '[a-z ]*?(\d)-component)");
++        static const std::regex re_minmax(R"(\b(max|min)\(\s*(-?[\d.]+f?)\s*,\s*([^(),]+)\))");
++        static const std::regex re_int_lit(R"((^|[^\w.])(\d+)(?![\w.]))");
++        static const std::regex re_ternary(R"(=\s*([\w.]+)\s*\?)");
++        static const std::regex re_fn_def(R"(^\s*(?:const\s+)?(?:float|vec[234]|int)\s+([A-Za-z_]\w*)\s*\()");
++        if (msg.find("unexpected end of file") != std::string::npos) {
++            long open = 0;
++            for (const auto& l : lines) {
++                usize cm = l.find("//");
++                std::string code = cm == std::string::npos ? l : l.substr(0, cm);
++                open += std::count(code.begin(), code.end(), '{') - std::count(code.begin(), code.end(), '}');
++            }
++            if (open > 0 && open < 8) {
++                lines.push_back(std::string((usize)open, '}'));
++                changed = true;
++                applied += " close-braces";
++                break;
++            }
++            continue;
++        } else if (tok.rfind("M_", 0) == 0 && msg.find("undeclared identifier") != std::string::npos) {
++            static const std::map<std::string, std::string> consts { { "M_PI", "3.14159265358979323846" },
++                                                                     { "M_PI_2", "1.57079632679489661923" },
++                                                                     { "M_PI_HALF", "1.57079632679489661923" },
++                                                                     { "M_TAU", "6.28318530717958647692" },
++                                                                     { "M_E", "2.71828182845904523536" } };
++            auto c = consts.find(tok);
++            if (c == consts.end()) continue;
++            usize at = lines.empty() ? 0 : 1; // after #version
++            lines.insert(lines.begin() + (long)at, "#define " + c->first + " " + c->second);
++            changed = true;
++            applied += " define-" + tok;
++            break;
++        } else if (msg.find("function does not return a value") != std::string::npos) {
++            static const std::regex re_hdr(R"(^\s*(float|vec[234]|int)\s+\w+\s*\()");
++            std::smatch mh;
++            if (! std::regex_search(line, mh, re_hdr)) continue;
++            long depth = 0;
++            bool started = false;
++            for (usize i = (usize)ln; i < lines.size(); i++) {
++                for (char c : lines[i]) {
++                    if (c == '{') {
++                        depth++;
++                        started = true;
++                    } else if (c == '}')
++                        depth--;
++                }
++                if (started && depth == 0) {
++                    usize pos = lines[i].rfind('}');
++                    std::string t = mh[1].str();
++                    lines[i].insert(pos, " return " + t + (t == "int" ? "(0); " : "(0.0); "));
++                    changed = true;
++                    applied += " default-return";
++                    break;
++                }
++            }
++            if (changed) break;
++            continue;
++        } else if (msg.find("can't modify shader input") != std::string::npos) {
++            static const std::regex re_lv(R"(l-value required \"(\w+)\")");
++            if (std::regex_search(msg, m, re_lv) && CopyInputToLocal(lines, m[1].str())) {
++                changed = true;
++                applied += " input-copy";
++                break; // line numbers changed
++            }
++            continue;
++        } else if (msg.find("no matching overloaded function") != std::string::npos &&
++                   (tok == "max" || tok == "min")) {
++            ok = SwapLiteralFirstArg(line, tok);
++        } else if (msg.find("no matching overloaded function") != std::string::npos &&
++                   line.find("v_TexCoord") != std::string::npos) {
++            static const std::regex re_tc(R"(\bv_TexCoord\b(?!\s*\.))");
++            std::string nl = std::regex_replace(line, re_tc, "v_TexCoord.xy");
++            ok             = nl != line;
++            line           = nl;
++        } else if (tok == "zw" && msg.find("out of range") != std::string::npos) {
++            usize p = line.find(".zw");
++            if (p != std::string::npos) {
++                line.replace(p, 3, ".xy");
++                ok = true;
++            }
++        } else if (msg.find("wrong operand types") != std::string::npos &&
++                   std::regex_search(msg, m, re_ops) && std::stoi(m[1].str()) > std::stoi(m[2].str())) {
++            ok = SwizzleFirstVar(line, std::stoi(m[2].str()));
++        } else if (msg.find("wrong operand types") != std::string::npos &&
++                   msg.find("uint") != std::string::npos && msg.find("int'") != std::string::npos) {
++            std::string nl = std::regex_replace(line, re_int_lit, "$1$2u");
++            ok             = nl != line;
++            line           = nl;
++        } else if (msg.find("boolean expression expected") != std::string::npos) {
++            std::string nl = std::regex_replace(line, re_ternary, "= bool($1) ?");
++            ok             = nl != line;
++            line           = nl;
++        } else if (msg.find("initializers must be constant") != std::string::npos ||
++                   msg.find("non-constant initializer") != std::string::npos) {
++            static const std::regex re_const(R"(\bconst\s+)");
++            for (int k = ln; k >= 0 && k > ln - 12 && ! ok; k--) {
++                std::string nl = std::regex_replace(lines[(usize)k], re_const, "",
++                                                    std::regex_constants::format_first_only);
++                if (nl != lines[(usize)k]) {
++                    lines[(usize)k] = nl;
++                    ok              = true;
++                }
++            }
++        } else if ((tok == "highp" && msg.find("precision qualifiers") != std::string::npos) ||
++                   (tok == "const" && msg.find("qualifiers allowed for function return") != std::string::npos)) {
++            // a user function shadowing a built-in (mod, fract...): rename it everywhere
++            if (std::regex_search(line, m, re_fn_def)) {
++                std::string name = m[1].str();
++                std::regex  re_call("\\b" + name + "\\s*\\(");
++                for (auto& l : lines) l = std::regex_replace(l, re_call, "we_" + name + "(");
++                static const std::regex re_c(R"(^(\s*)const\s+)");
++                line    = std::regex_replace(line, re_c, "$1");
++                changed = true;
++                applied += " rename-" + name;
++                break;
++            }
++            continue;
++        } else if (std::regex_search(msg, m, re_to_vec)) {
++            ok = WrapRhs(line, VecType(std::stoi(m[2].str())), "");
++        } else if (std::regex_search(msg, m, re_vec_to_vec)) {
++            int from = std::stoi(m[1].str()), to = std::stoi(m[2].str());
++            if (from > to) ok = WrapRhs(line, "", std::string(".") + std::string("xyzw").substr(0, (usize)to));
++            else ok = WrapRhs(line, VecType(to), ""); // vec2 -> vec3: let the constructor pad? not valid
++        } else if (std::regex_search(msg, m, re_vec_to_float)) {
++            ok = WrapRhs(line, "", ".x");
++        } else if (std::regex_search(msg, m, re_to_int)) {
++            ok = WrapRhs(line, m[1].str(), "");
++        } else if (std::regex_search(msg, m, re_bool_to_float)) {
++            ok = WrapAllRhs(line, m[1].str());
++        } else if (tok == "%" && msg.find("wrong operand types") != std::string::npos) {
++            std::string nl = std::regex_replace(line, re_mod, "mod(float($1), float($2))",
++                                                std::regex_constants::format_first_only);
++            ok             = nl != line;
++            line           = nl;
++        } else if ((tok == "*" || tok == "+" || tok == "-") && msg.find("bool") != std::string::npos) {
++            std::string nl = std::regex_replace(line, re_cmp, "float($1)", std::regex_constants::format_first_only);
++            ok             = nl != line;
++            line           = nl;
++        }
++        if (ok) {
++            done.insert(ln);
++            changed = true;
++            applied += " L" + std::to_string(ln + 1);
++        }
++    }
++    if (changed) src = JoinLines(lines);
++    return changed;
++}
++} // namespace
++
+ inline bool parse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessages emsg,
+                   glslang::TShader& shader) {
+     auto* data   = unit.src.c_str();
+@@ -118,6 +451,27 @@ inline bool parse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessa
+     return true;
+ }
+ 
++inline bool quietParse(const ShaderCompUnit& unit, const ShaderCompOpt& opt, EShMessages emsg,
++                       glslang::TShader& shader) {
++    auto* data   = unit.src.c_str();
++    auto  client = getClient(opt.client_ver);
++    shader.setStrings(&data, 1);
++    shader.setEnvInput(opt.hlsl ? glslang::EShSourceHlsl : glslang::EShSourceGlsl,
++                       EShLanguage::EShLangVertex,
++                       client,
++                       ClientInputSemanticsVersion);
++    shader.setEnvClient(client, opt.client_ver);
++    shader.setEnvTarget(glslang::EShTargetLanguage::EShTargetSpv, getTargetVersion(opt.client_ver));
++    if (opt.auto_map_locations) shader.setAutoMapLocations(true);
++    if (opt.auto_map_bindings) shader.setAutoMapBindings(true);
++    if (opt.relaxed_rules_vulkan) {
++        shader.setGlobalUniformBinding(opt.global_uniform_binding);
++        shader.setEnvInputVulkanRulesRelaxed();
++    }
++    TBuiltInResource resource = DefaultTBuiltInResource;
++    return shader.parse(&resource, 110, false, emsg);
++}
++
+ inline void SetMessageOptions(const ShaderCompOpt& opt, EShMessages& emsg) {
+     emsg = (EShMessages)(EShMsgDefault | EShMsgSpvRules);
+     if (opt.relaxed_errors_glsl) emsg = (EShMessages)(emsg | EShMsgRelaxedErrors);
+@@ -415,11 +769,31 @@ bool wallpaper::vulkan::CompileAndLinkShaderUnits(std::span<const ShaderCompUnit
+     EShMessages       emsg;
+     SetMessageOptions(opt, emsg);
+     std::vector<std::unique_ptr<glslang::TShader>> shaders;
+-    for (auto& unit : compUnits) {
+-        shaders.emplace_back(std::make_unique<glslang::TShader>(unit.stage));
+-        auto& shader = *(shaders.back());
+-        if (! parse(unit, opt, emsg, shader)) return false;
+-        program.addShader(&shader);
++    std::vector<ShaderCompUnit> units(compUnits.begin(), compUnits.end());
++    for (auto& unit : units) {
++        bool ok = false;
++        for (int attempt = 0; attempt < 16; attempt++) {
++            auto shader = std::make_unique<glslang::TShader>(unit.stage);
++            const bool last = attempt == 15;
++            if (quietParse(unit, opt, emsg, *shader)) {
++                if (attempt > 0) LOG_INFO("shader repaired after %d fix pass(es)", attempt);
++                shaders.push_back(std::move(shader));
++                ok = true;
++                break;
++            }
++            std::string applied;
++            const std::string before = unit.src;
++            if (last || ! RepairGlsl(unit.src, shader->getInfoLog(), applied) || unit.src == before ||
++                std::count(unit.src.begin(), unit.src.end(), '\n') > 20000) {
++                unit.src = before;
++                // report the original failure as before
++                auto again = std::make_unique<glslang::TShader>(unit.stage);
++                parse(unit, opt, emsg, *again);
++                break;
++            }
++        }
++        if (! ok) return false;
++        program.addShader(shaders.back().get());
+     }
+ 
+     if (! program.link(emsg)) {
+diff --git a/src/Vulkan/StagingBuffer.cpp b/src/Vulkan/StagingBuffer.cpp
+index 800df6a..3f13a07 100644
+--- a/src/Vulkan/StagingBuffer.cpp
++++ b/src/Vulkan/StagingBuffer.cpp
+@@ -172,8 +172,14 @@ bool StagingBuffer::allocateSubRef(VkDeviceSize size, StagingBufferRef& ref,
+     if (p_block == nullptr) return false;
+ 
+     auto& block = *p_block;
+-    if (old_block_num < m_virtual_blocks.size()) {
+-        if (! increaseBuf(block.size)) {
++    // grow the physical buffer only when the new block does not fit, and then with
++    // headroom (x1.5): each growth reads the whole mapped buffer back, so growing
++    // block by block made scenes with many particle systems take minutes to load
++    const VkDeviceSize need = block.offset + block.size;
++    if (old_block_num < m_virtual_blocks.size() && need > m_stage_buf.req_size) {
++        VkDeviceSize grow = need - m_stage_buf.req_size;
++        grow              = std::max(grow, m_stage_buf.req_size / 2);
++        if (! increaseBuf(grow)) {
+             auto& block = m_virtual_blocks.back();
+             vmaClearVirtualBlock(block.handle);
+             vmaDestroyVirtualBlock(block.handle);
+diff --git a/src/Vulkan/TextureCache.cpp b/src/Vulkan/TextureCache.cpp
+index 4f76e34..1ef93c0 100644
+--- a/src/Vulkan/TextureCache.cpp
++++ b/src/Vulkan/TextureCache.cpp
+@@ -501,6 +501,38 @@ ImageSlotsRef TextureCache::CreateTex(Image& image) {
+     return m_tex_map[image.key];
+ }
+ 
++bool TextureCache::UpdateTex(std::string_view key, const uint8_t* rgba, usize size, uint32_t w,
++                             uint32_t h) {
++    auto it = m_tex_map.find(std::string(key));
++    if (it == m_tex_map.end() || it->second.slots.empty()) {
++        return false;
++    }
++    auto& image = it->second.slots[0];
++    if (image.extent.width != w || image.extent.height != h || size < (usize)w * h * 4) {
++        LOG_ERROR("UpdateTex: %s size %ux%u != %ux%u", std::string(key).c_str(), image.extent.width,
++                  image.extent.height, w, h);
++        return false;
++    }
++    if (! m_tex_cmd) allocateCmd();
++
++    // the texture may still be read by a frame in flight
++    m_device.handle().WaitIdle();
++
++    VmaBufferParameters buf;
++    if (! CreateStagingBuffer(m_device.vma_allocator(), (u32)size, buf)) return false;
++    {
++        void* v_data;
++        VVK_CHECK(buf.handle.MapMemory(&v_data));
++        memcpy(v_data, rgba, size);
++        buf.handle.UnMapMemory();
++    }
++    std::array<BufferParameters, 1> bufs { buf };
++    std::array<VkExtent3D, 1>       exts { VkExtent3D { w, h, 1 } };
++    CopyImageData(bufs, exts, m_device.graphics_queue().handle, m_tex_cmd, image);
++    m_device.handle().WaitIdle();
++    return true;
++}
++
+ void TextureCache::allocateCmd() {
+     const auto& pool = m_device.cmd_pool();
+     VVK_CHECK(pool.Allocate(1, VK_COMMAND_BUFFER_LEVEL_PRIMARY, m_tex_cmds));
+diff --git a/src/Vulkan/include/Vulkan/TextureCache.hpp b/src/Vulkan/include/Vulkan/TextureCache.hpp
+index a4814a2..dbac4cc 100644
+--- a/src/Vulkan/include/Vulkan/TextureCache.hpp
++++ b/src/Vulkan/include/Vulkan/TextureCache.hpp
+@@ -46,6 +46,8 @@ public:
+     std::optional<ExImageParameters> CreateExTex(uint32_t witdh, uint32_t height, VkFormat,
+                                                  VkImageTiling);
+     ImageSlotsRef                    CreateTex(Image&);
++    // overwrite a texture created by CreateTex (same size, single mip level)
++    bool UpdateTex(std::string_view key, const uint8_t* rgba, usize size, uint32_t w, uint32_t h);
+ 
+     std::optional<ImageParameters> Query(std::string_view key, TextureKey content_hash,
+                                          bool persist = false);
+diff --git a/src/VulkanRender/CustomShaderPass.cpp b/src/VulkanRender/CustomShaderPass.cpp
+index 9b6acf1..a67fac2 100644
+--- a/src/VulkanRender/CustomShaderPass.cpp
++++ b/src/VulkanRender/CustomShaderPass.cpp
+@@ -9,6 +9,7 @@
+ #include "Resource.hpp"
+ #include "PassCommon.hpp"
+ #include "Interface/IImageParser.h"
++#include "Image.hpp"
+ 
+ #include "Core/ArrayHelper.hpp"
+ 
+@@ -101,6 +102,38 @@ static void UpdateUniform(StagingBuffer* buf, const StagingBufferRef& bufref,
+     buf->writeToBuf(bufref, value_u8, offset);
+ }
+ 
++// A 1x1 transparent texture bound in place of textures that failed to load or
++// render targets that do not exist. Leaving a binding unwritten makes the shader
++// read an undefined descriptor, which hangs the GPU on RADV (ring gfx timeout).
++// Light cookies, the shadow atlas and depth buffers are not rendered by this
++// renderer: "white" there means full light / no shadow / far depth, so lit scenes
++// keep their brightness. Everything else falls back to transparent black.
++static bool WantsWhiteFallback(std::string_view name) {
++    return name.find("shadowAtlas") != std::string_view::npos ||
++           name.find("lightCookie") != std::string_view::npos ||
++           name.find("DepthBuffer") != std::string_view::npos;
++}
++
++static ImageSlotsRef FallbackTexture(const Device& device, bool white = false) {
++    wallpaper::Image img;
++    img.key           = white ? "__wekde_fallback_white_1x1" : "__wekde_fallback_1x1";
++    img.header.format = wallpaper::TextureFormat::RGBA8;
++    img.header.count  = 1;
++    img.slots.resize(1);
++    auto& slot  = img.slots[0];
++    slot.width  = 1;
++    slot.height = 1;
++    wallpaper::ImageData data;
++    data.width  = 1;
++    data.height = 1;
++    data.size   = 4;
++    data.data   = wallpaper::ImageDataPtr(white ? new uint8_t[4] { 255, 255, 255, 255 }
++                                              : new uint8_t[4] { 0, 0, 0, 0 },
++                                        [](uint8_t* p) { delete[] p; });
++    slot.mipmaps.push_back(std::move(data));
++    return device.tex_cache().CreateTex(img);
++}
++
+ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingResources& rr) {
+     m_desc.vk_textures.resize(m_desc.textures.size());
+     for (usize i = 0; i < m_desc.textures.size(); i++) {
+@@ -109,17 +142,24 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+ 
+         ImageSlotsRef img_slots;
+         if (IsSpecTex(tex_name)) {
+-            if (scene.renderTargets.count(tex_name) == 0) continue;
++            if (scene.renderTargets.count(tex_name) == 0) {
++                m_desc.vk_textures[i] = FallbackTexture(device, WantsWhiteFallback(tex_name));
++                continue;
++            }
+             auto& rt  = scene.renderTargets.at(tex_name);
+             auto  opt = device.tex_cache().Query(tex_name, ToTexKey(rt), ! rt.allowReuse);
+-            if (! opt.has_value()) continue;
++            if (! opt.has_value()) {
++                m_desc.vk_textures[i] = FallbackTexture(device, WantsWhiteFallback(tex_name));
++                continue;
++            }
+             img_slots.slots = { opt.value() };
+         } else {
+             auto image = scene.imageParser->Parse(tex_name);
+             if (image) {
+                 img_slots = device.tex_cache().CreateTex(*image);
+             } else {
+-                LOG_ERROR("parse tex \"%s\" failed", tex_name.c_str());
++                LOG_ERROR("parse tex \"%s\" failed, using a blank texture", tex_name.c_str());
++                img_slots = FallbackTexture(device, WantsWhiteFallback(tex_name));
+             }
+         }
+         m_desc.vk_textures[i] = img_slots;
+@@ -168,11 +208,25 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+                 return item.second;
+             });
+ 
++        // every sampler the shader declares must get a texture, even when the material
++        // lists fewer textures (or none) for it
++        usize need = m_desc.vk_textures.size();
++        for (usize i = 0; i < WE_GLTEX_NAMES.size(); i++)
++            if (exists(ref.binding_map, WE_GLTEX_NAMES[i])) need = std::max(need, i + 1);
++        if (need > m_desc.vk_textures.size()) m_desc.vk_textures.resize(need);
++        m_desc.vk_tex_binding.clear();
++
+         for (usize i = 0; i < m_desc.vk_textures.size(); i++) {
+             i32 binding { -1 };
+             if (exists(ref.binding_map, WE_GLTEX_NAMES[i]))
+                 binding = (i32)ref.binding_map.at(WE_GLTEX_NAMES[i]).binding;
+             m_desc.vk_tex_binding.push_back(binding);
++            if (binding >= 0 && m_desc.vk_textures[i].slots.empty()) {
++                LOG_INFO("shader '%s' samples %s with no texture, binding a blank one",
++                         mesh.Material()->customShader.shader->name.c_str(),
++                         WE_GLTEX_NAMES[i]);
++                m_desc.vk_textures[i] = FallbackTexture(device);
++            }
+         }
+     }
+ 
+@@ -250,6 +304,7 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+             m_desc.blending = color_blend.blendEnable;
+ 
+             SetAttachmentLoadOp(blendmode, loadOp);
++            m_desc.load_dont_care = loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         }
+         auto opt = CreateRenderPass(device.handle(),
+                                     VK_FORMAT_R8G8B8A8_UNORM,
+@@ -389,6 +444,12 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+ }
+ 
+ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
++    // A layer hidden by a script: a pass that would discard its target (DONT_CARE)
++    // is skipped entirely so the target keeps what is already there. The first
++    // frame still runs it (without drawing) so images get their initial layout.
++    const bool hidden_node = m_desc.node != nullptr && ! m_desc.node->Visible();
++    if (hidden_node && m_desc.load_dont_care && m_desc.exec_count > 0) return;
++    m_desc.exec_count++;
+     if (m_desc.update_op) m_desc.update_op();
+ 
+     auto&                   cmd    = rr.command;
+@@ -490,7 +551,11 @@ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
+         auto& buf = m_desc.vertex_bufs[i];
+         cmd.BindVertexBuffers((u32)i, 1, &gpu_buf, &buf.offset);
+     }
+-    if (m_desc.index_buf) {
++    // a layer hidden by a script keeps its render pass (clears / layout transitions)
++    // but draws nothing
++    const bool hidden = m_desc.node != nullptr && ! m_desc.node->Visible();
++    if (hidden) {
++    } else if (m_desc.index_buf) {
+         cmd.BindIndexBuffer(gpu_buf, m_desc.index_buf.offset, VK_INDEX_TYPE_UINT16);
+         cmd.DrawIndexed(m_desc.draw_count, 1, 0, 0, 0);
+     } else {
+diff --git a/src/VulkanRender/CustomShaderPass.hpp b/src/VulkanRender/CustomShaderPass.hpp
+index 56abdf5..790d017 100644
+--- a/src/VulkanRender/CustomShaderPass.hpp
++++ b/src/VulkanRender/CustomShaderPass.hpp
+@@ -21,6 +21,8 @@ public:
+     struct Desc {
+         // in
+         SceneNode*               node { nullptr };
++        bool                     load_dont_care { false }; // render pass discards the target
++        u32                      exec_count { 0 };
+         std::vector<std::string> textures;
+         std::string              output;
+         sprite_map_t             sprites_map;
+diff --git a/src/VulkanRender/VulkanRender.cpp b/src/VulkanRender/VulkanRender.cpp
+index 9fb7776..95e789b 100644
+--- a/src/VulkanRender/VulkanRender.cpp
++++ b/src/VulkanRender/VulkanRender.cpp
+@@ -101,6 +101,11 @@ bool VulkanRender::inited() const { return pImpl->m_inited; }
+ bool VulkanRender::init(RenderInitInfo info) { return pImpl->init(info); }
+ void VulkanRender::destroy() { pImpl->destroy(); }
+ void VulkanRender::drawFrame(Scene& scene) { pImpl->drawFrame(scene); };
++bool VulkanRender::UpdateTexture(std::string_view key, const std::vector<uint8_t>& rgba, uint32_t w,
++                                 uint32_t h) {
++    if (! pImpl->m_device) return false;
++    return pImpl->m_device->tex_cache().UpdateTex(key, rgba.data(), rgba.size(), w, h);
++}
+ void VulkanRender::clearLastRenderGraph() { pImpl->clearLastRenderGraph(); };
+ void VulkanRender::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
+     pImpl->compileRenderGraph(scene, rg);
+diff --git a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp b/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
+index 031fb74..35c9be7 100644
+--- a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
++++ b/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
+@@ -1,4 +1,7 @@
+ #pragma once
++#include <vector>
++#include <string_view>
++#include <cstdint>
+ 
+ #include "RenderGraph/RenderGraph.hpp"
+ #include "SceneWallpaperSurface.hpp"
+@@ -26,6 +29,8 @@ public:
+     void destroy();
+ 
+     void drawFrame(Scene&);
++    // replace the pixels of a loaded texture (text layers)
++    bool UpdateTexture(std::string_view key, const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h);
+ 
+     void clearLastRenderGraph();
+     void compileRenderGraph(Scene&, rg::RenderGraph&);
+diff --git a/src/WPMdlParser.cpp b/src/WPMdlParser.cpp
+index 122c033..f815a8d 100644
+--- a/src/WPMdlParser.cpp
++++ b/src/WPMdlParser.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "WPMdlParser.hpp"
+ #include "Fs/VFS.h"
+ #include "Fs/IBinaryStream.h"
+@@ -60,36 +61,67 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+     // 0    
+     f.ReadInt32();
+ 
+-    bool alt_mdl_format = false;
+-    uint32_t curr = f.ReadUint32();
++    bool     alt_mdl_format = false;
++    uint32_t extra_words    = 0; // 32-bit words between position and blend indices
++    uint32_t curr           = f.ReadUint32();
+ 
+-    // if the uint at the normal vertex size position is 0, then this file
+-    // uses the alternative MDL format, therefore the actual vertex size is
+-    // located after the herald value, and we'll need to account for other differences later on.
+-    if(curr == 0){
++    // If the uint at the normal vertex size position is 0, the file uses an alternative
++    // format: the vertex size follows a "herald" value (0x01800009 / 0x0180000F /
++    // 0x0181000E ...) and vertices carry extra data (normal, tangent ...).
++    if (curr == 0) {
+         alt_mdl_format = true;
+-        while (curr != alt_format_vertex_size_herald_value){
++        bool found     = false;
++        while (f.Tell() + 4 <= (idx)f.Size()) {
+             curr = f.ReadUint32();
++            if ((curr >> 16) == 0x0180 || (curr >> 16) == 0x0181) {
++                found = true;
++                break;
++            }
+         }
+-        curr = f.ReadUint32();
+-    }
+-    else if(curr == std_format_vertex_size_herald_value){
++        if (! found) {
++            LOG_ERROR("mdl: vertex data not found in %s", str_path.c_str());
++            return false;
++        }
++        const uint32_t herald = curr;
++        curr                  = f.ReadUint32();
++        if (herald == alt_format_vertex_size_herald_value)
++            extra_words = 7;
++        else if (herald == 0x0181000E)
++            extra_words = 8;
++        else if (herald == std_format_vertex_size_herald_value)
++            extra_words = 0;
++        else {
++            // unknown layout: pick the extra word count that divides the vertex block
++            bool ok = false;
++            for (uint32_t e : { 8u, 7u, 9u, 10u, 6u, 4u, 11u, 12u, 0u }) {
++                if (curr % ((13u + e) * 4u) == 0) {
++                    extra_words = e;
++                    ok          = true;
++                    break;
++                }
++            }
++            if (! ok) {
++                LOG_ERROR("mdl: unknown vertex layout 0x%08x in %s", herald, str_path.c_str());
++                return false;
++            }
++            LOG_INFO("mdl: unknown vertex layout 0x%08x, guessed %u extra words", herald, extra_words);
++        }
++    } else if (curr == std_format_vertex_size_herald_value) {
+         curr = f.ReadUint32();
+     }
+ 
+-    uint32_t vertex_size = curr;
+-    if (vertex_size % (alt_mdl_format? alt_singile_vertex : singile_vertex) != 0) {
++    const uint32_t vertex_stride = singile_vertex + extra_words * 4u;
++    uint32_t       vertex_size   = curr;
++    if (vertex_size % vertex_stride != 0) {
+         LOG_ERROR("unsupport mdl vertex size %d", vertex_size);
+         return false;
+     }
+ 
+-    // if using the alternative MDL format, vertexes contain 7 extra 32-bit chunks between
+-    // position and blend indices
+-    uint32_t vertex_num = vertex_size / (alt_mdl_format ? alt_singile_vertex : singile_vertex);
++    uint32_t vertex_num = vertex_size / vertex_stride;
+     mdl.vertexs.resize(vertex_num);
+     for (auto& vert : mdl.vertexs) {
+         for (auto& v : vert.position) v = f.ReadFloat();
+-        if(alt_mdl_format) {for (int i = 0; i < 7; i++) f.ReadUint32();}
++        for (uint32_t i = 0; i < extra_words; i++) f.ReadUint32();
+         for (auto& v : vert.blend_indices) v = f.ReadUint32();
+         for (auto& v : vert.weight) v = f.ReadFloat();
+         for (auto& v : vert.texcoord) v = f.ReadFloat();
+@@ -107,6 +139,34 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+         for (auto& v : id) v = f.ReadUint16();
+     }
+ 
++    // MDLV0023+ stores an extra block between the indices and the bone section:
++    // skip forward to the "MDLS" tag instead of assuming it follows right away
++    {
++        const idx start = f.Tell();
++        char      tag[4] { 0, 0, 0, 0 };
++        bool      found = false;
++        for (idx i = 0; i < (idx)(4 * 1024 * 1024); i++) {
++            uint8_t c;
++            if (f.Read(&c, 1) != 1) break;
++            tag[0] = tag[1];
++            tag[1] = tag[2];
++            tag[2] = tag[3];
++            tag[3] = (char)c;
++            if (tag[0] == 'M' && tag[1] == 'D' && tag[2] == 'L' && tag[3] == 'S') {
++                f.SeekSet(f.Tell() - 4);
++                found = true;
++                break;
++            }
++        }
++        if (! found) {
++            LOG_ERROR("mdl: bone section not found in %s", str_path.c_str());
++            return false;
++        }
++        if (f.Tell() != start)
++            LOG_INFO("mdl: skipped %lld unknown bytes before bones (MDLV%04d)",
++                     (long long)(f.Tell() - start),
++                     mdl.mdlv);
++    }
+     mdl.mdls = ReadMDLVesion(f);
+ 
+     size_t bones_file_end = f.ReadUint32();
+@@ -186,32 +246,38 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+     // attachments before the MDLA section, so we need to skip them
+     std::string mdType = "";
+     std::string mdVersion;
+-    
+-    do {
+-        std::string mdPrefix = f.ReadStr();
+-
+-        // sometimes there can be other garbage in this gap, so we need to 
+-        // skip over that as well
+-        if(mdPrefix.length() == 8){
+-            mdType = mdPrefix.substr(0, 4);
+-            mdVersion = mdPrefix.substr(4, 4);
+-
+-            if(mdType == "MDAT"){
+-                f.ReadUint32(); // skip 4 bytes
+-                uint32_t num_attachments = f.ReadUint16(); // number of attachments in the MDAT section
+-
+-                for(int i = 0; i < num_attachments; i++){
+-                    f.ReadUint16(); // skip 2 bytes
+-                    std::string attachment_name = f.ReadStr(); // attachment name
+-                    int bytesToRead = mdat_attachment_data_byte_length;
+-                    for(int j = 0; j < bytesToRead; j++){
+-                        f.ReadUint8();
+-                    }
+-
++    bool        anim_broken = false; // keep the puppet, drop broken animations
++
++    // Find the animation section by scanning for the "MDLA" tag. Reading whole
++    // strings here could glue the tag to preceding bytes and then loop forever
++    // at the end of the file. MDAT attachment sections in between are skipped
++    // by the scan as well.
++    {
++        char tag[4] { 0, 0, 0, 0 };
++        bool found = false;
++        while (true) {
++            uint8_t c;
++            if (f.Read(&c, 1) != 1) break;
++            tag[0] = tag[1];
++            tag[1] = tag[2];
++            tag[2] = tag[3];
++            tag[3] = (char)c;
++            if (tag[0] == 'M' && tag[1] == 'D' && tag[2] == 'L' && tag[3] == 'A') {
++                f.SeekSet(f.Tell() - 4);
++                std::string prefix = f.ReadStr();
++                if (prefix.length() == 8) {
++                    mdType    = prefix.substr(0, 4);
++                    mdVersion = prefix.substr(4, 4);
++                    found     = true;
+                 }
++                break;
+             }
+         }
+-    } while (mdType != "MDLA");
++        if (! found) {
++            // no animations: the puppet can still be drawn in its rest pose
++            mdl.mdla = 0;
++        }
++    }
+     
+ 
+     if(mdType == "MDLA" && mdVersion.length() > 0){
+@@ -223,11 +289,51 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+             uint anim_num = f.ReadUint32();
+             anims.resize(anim_num);
+             for (auto& anim : anims) {
++                if (anim_broken) break;
+                 // there can be a variable number of 32-bit 0s between animations
+                 anim.id = 0;
+-                while(anim.id == 0){
++                if (alt_mdl_format) {
++                    // the gap of zeros between animations is not a multiple of 4 bytes:
++                    // skip zero bytes, then pick the start that is followed by a valid header
++                    idx q = f.Tell();
++                    while (q < (idx)f.Size()) {
++                        f.SeekSet(q);
++                        if (f.ReadUint8() != 0) break;
++                        q++;
++                    }
++                    auto valid_at = [&](idx start) -> bool {
++                        if (start < 0 || start + 8 >= (idx)f.Size()) return false;
++                        f.SeekSet(start);
++                        int32_t id = f.ReadInt32();
++                        if (id <= 0) return false;
++                        f.ReadInt32();
++                        std::string name = f.ReadStr();
++                        if (name.empty()) name = f.ReadStr();
++                        std::string mode = f.ReadStr();
++                        return mode == "loop" || mode == "mirror" || mode == "single";
++                    };
++                    idx found = -1;
++                    for (idx back = 0; back < 4 && found < 0; back++)
++                        if (valid_at(q - back)) found = q - back;
++                    if (found < 0) {
++                        LOG_ERROR("mdl: animation data not understood in %s", str_path.c_str());
++                        anim_broken = true;
++                        break;
++                    }
++                    f.SeekSet(found);
+                     anim.id = f.ReadInt32();
++                } else {
++                    int guard = 0;
++                    while (anim.id == 0) {
++                        if (++guard > 4096 || f.Tell() >= (idx)f.Size()) {
++                            LOG_ERROR("mdl: animation data truncated in %s", str_path.c_str());
++                            anim_broken = true;
++                            break;
++                        }
++                        anim.id = f.ReadInt32();
++                    }
+                 }
++                if (anim_broken) break;
+     
+                 if (anim.id <= 0) {
+                     LOG_ERROR("wrong anime id %d", anim.id);
+@@ -287,8 +393,10 @@ bool WPMdlParser::Parse(std::string_view path, fs::VFS& vfs, WPMdl& mdl) {
+         }
+     }
+     
++    if (anim_broken) anims.clear();
+     mdl.puppet->prepared();
+ 
++    if (std::getenv("WE_NO_PUPPET_ANIM")) anims.clear();
+     LOG_INFO("read puppet: mdlv: %d, nmdls: %d, mdla: %d, bones: %d, anims: %d",
+              mdl.mdlv,
+              mdl.mdls,
+diff --git a/src/WPSceneParser.cpp b/src/WPSceneParser.cpp
+index d4aae81..6ca5ea5 100644
+--- a/src/WPSceneParser.cpp
++++ b/src/WPSceneParser.cpp
+@@ -10,6 +10,7 @@
+ #include "SpecTexs.hpp"
+ 
+ #include "WPShaderParser.hpp"
++#include "Text/TextLayers.hpp"
+ #include "WPTexImageParser.hpp"
+ #include "WPParticleParser.hpp"
+ #include "WPSoundParser.hpp"
+@@ -37,6 +38,8 @@
+ #include <functional>
+ #include <regex>
+ #include <variant>
++#include <set>
++#include <cstdlib>
+ #include <Eigen/Dense>
+ 
+ using namespace wallpaper;
+@@ -55,6 +58,16 @@ struct ParseContext {
+     std::shared_ptr<SceneNode> effect_camera_node;
+     std::shared_ptr<SceneNode> global_camera_node;
+     std::shared_ptr<SceneNode> global_perspective_camera_node;
++
++    // experimental SceneScript support: nodes of each scene object by id
++    struct ScriptNodes {
++        SceneNode*              trans { nullptr };
++        std::vector<SceneNode*> mats;
++        std::array<float, 3>    offset { 0.0f, 0.0f, 0.0f };
++        bool                    can_hide { true }; // unused, kept for layout
++        std::vector<SceneNode*> all;               // every node that draws this layer
++    };
++    std::unordered_map<i32, ScriptNodes> script_nodes;
+ };
+ 
+ using WPObjectVar = std::variant<wpscene::WPImageObject, wpscene::WPParticleObject,
+@@ -594,6 +607,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+     LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
+     spImgNode->ID() = wpimgobj.id;
+ 
++    ParseContext::ScriptNodes script_nodes;
++    script_nodes.can_hide = ! (wpimgobj.fullscreen || isCompose);
++    script_nodes.trans = spImgNode.get();
++    script_nodes.mats.push_back(spImgNode.get());
++    script_nodes.all.push_back(spImgNode.get());
++    script_nodes.offset = { spImgNode->Translate()[0] - wpimgobj.origin[0],
++                            spImgNode->Translate()[1] - wpimgobj.origin[1],
++                            spImgNode->Translate()[2] - wpimgobj.origin[2] };
++
+     SceneMaterial     material;
+     WPShaderValueData svData;
+ 
+@@ -738,6 +760,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+                 spImgNode->CopyTrans(SceneNode());
+             }
+             scene.cameras.at(nodeAddr)->AttatchImgEffect(imgEffectLayer);
++            script_nodes.trans = &imgEffectLayer->FinalNode();
++            script_nodes.mats.push_back(&imgEffectLayer->FinalNode());
++            script_nodes.all.push_back(&imgEffectLayer->FinalNode());
+         }
+         // set renderTarget for ping-pong operate
+         {
+@@ -876,6 +901,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+                 spEffNode->AddMesh(spMesh);
+ 
+                 context.shader_updater->SetNodeData(spEffNode.get(), svData);
++                script_nodes.all.push_back(spEffNode.get());
+                 imgEffect->nodes.push_back({ matOutRT, spEffNode });
+             }
+ 
+@@ -886,6 +912,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+             }
+         }
+     }
++    context.script_nodes[wpimgobj.id] = script_nodes;
+     context.scene->sceneGraph->AppendChild(spImgNode);
+ }
+ 
+@@ -938,6 +965,10 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+     auto& particle_obj = *p_particle_obj;
+     auto& vfs          = *context.vfs;
+ 
++    if (particle_obj.renderers.empty()) {
++        LOG_ERROR("particle '%s' has no renderer, skipped", wppartobj.name.c_str());
++        return;
++    }
+     auto wppartRenderer = particle_obj.renderers.at(0);
+     bool render_rope    = sstart_with(wppartRenderer.name, "rope");
+     bool hastrail       = send_with(wppartRenderer.name, "trail");
+@@ -1067,8 +1098,13 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+ 
+     if (is_child)
+         child_ptr.node_parent->AppendChild(spNode);
+-    else
++    else {
++        ParseContext::ScriptNodes sn;
++        sn.trans                            = spNode.get();
++        sn.all.push_back(spNode.get());
++        context.script_nodes[wppartobj.id] = sn;
+         context.scene->sceneGraph->AppendChild(spNode);
++    }
+ }
+ 
+ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
+@@ -1088,19 +1124,169 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
+ template<typename T>
+ void AddWPObject(std::vector<WPObjectVar>& objs, const nlohmann::json& json_obj, fs::VFS& vfs) {
+     T wpobj;
+-    if (! wpobj.FromJson(json_obj, vfs)) {
+-        LOG_ERROR("parse scene object failed, name: %s", wpobj.name.c_str());
++    try {
++        if (! wpobj.FromJson(json_obj, vfs)) {
++            LOG_ERROR("parse scene object failed, name: %s", wpobj.name.c_str());
++            return;
++        }
++    } catch (const std::exception& e) {
++        LOG_ERROR("parse scene object '%s' threw, skipped: %s", wpobj.name.c_str(), e.what());
+         return;
+     }
+     if (! wpobj.visible) return;
+     objs.push_back(wpobj);
+ }
++// ---- user properties: {"user": name | {name, condition}, "value": v}
++bool UserCondition(const nlohmann::json& pv, const nlohmann::json& cond) {
++    auto as_str = [](const nlohmann::json& v) {
++        if (v.is_string()) return v.get<std::string>();
++        return v.dump();
++    };
++    if (pv.is_number() && (cond.is_number() || cond.is_string())) {
++        try {
++            double c = cond.is_number() ? cond.get<double>() : std::stod(cond.get<std::string>());
++            return std::abs(pv.get<double>() - c) < 1e-6;
++        } catch (...) {
++        }
++    }
++    if (pv.is_boolean() && cond.is_string()) return (pv.get<bool>() ? "true" : "false") == cond.get<std::string>() ||
++                                                   (pv.get<bool>() ? "1" : "0") == cond.get<std::string>();
++    return as_str(pv) == as_str(cond);
++}
++
++void ConvertLike(nlohmann::json& target, const nlohmann::json& pv) {
++    if (target.is_boolean()) {
++        if (pv.is_boolean()) target = pv.get<bool>();
++        else if (pv.is_number()) target = pv.get<double>() != 0.0;
++        else if (pv.is_string()) target = pv.get<std::string>() == "true" || pv.get<std::string>() == "1";
++    } else if (target.is_number()) {
++        if (pv.is_number()) target = pv.get<double>();
++        else if (pv.is_boolean()) target = pv.get<bool>() ? 1.0 : 0.0;
++        else if (pv.is_string()) {
++            try {
++                target = std::stod(pv.get<std::string>());
++            } catch (...) {
++            }
++        }
++    } else if (target.is_string()) {
++        if (pv.is_string()) target = pv.get<std::string>();
++        else if (pv.is_number()) target = pv.dump();
++    }
++}
++
++int ResolveUserProperties(nlohmann::json& node, const nlohmann::json& props) {
++    int n = 0;
++    if (node.is_object()) {
++        if (node.contains("user") && node.contains("value")) {
++            const auto& u = node.at("user");
++            if (u.is_string() && props.contains(u.get<std::string>())) {
++                const auto& p = props.at(u.get<std::string>());
++                if (p.is_object() && p.contains("value") && ! p.at("value").is_null()) {
++                    ConvertLike(node["value"], p.at("value"));
++                    n++;
++                }
++            } else if (u.is_object() && u.contains("name") && u.at("name").is_string() &&
++                       props.contains(u.at("name").get<std::string>())) {
++                const auto& p = props.at(u.at("name").get<std::string>());
++                if (p.is_object() && p.contains("value") && u.contains("condition")) {
++                    bool ok = UserCondition(p.at("value"), u.at("condition"));
++                    if (node.at("value").is_boolean()) node["value"] = ok;
++                    n++;
++                }
++            }
++        }
++        for (auto it = node.begin(); it != node.end(); ++it) n += ResolveUserProperties(it.value(), props);
++    } else if (node.is_array()) {
++        for (auto& v : node) n += ResolveUserProperties(v, props);
++    }
++    return n;
++}
++
++// ---- experimental SceneScript helpers
++const nlohmann::json* ScriptPropValue(const nlohmann::json& j, const char* key) {
++    if (! j.contains(key)) return nullptr;
++    const auto& v = j.at(key);
++    if (v.is_object()) return v.contains("value") ? &v.at("value") : nullptr;
++    return &v;
++}
++
++template<std::size_t N>
++void ScriptReadVec(const nlohmann::json* v, std::array<float, N>& out) {
++    if (v == nullptr) return;
++    if (v->is_string()) {
++        std::istringstream ss(v->get<std::string>());
++        for (std::size_t i = 0; i < N; i++) {
++            float f;
++            if (ss >> f) out[i] = f;
++        }
++    } else if (v->is_number()) {
++        for (auto& o : out) o = v->get<float>();
++    } else if (v->is_array()) {
++        for (std::size_t i = 0; i < N && i < v->size(); i++)
++            if (v->at(i).is_number()) out[i] = v->at(i).get<float>();
++    }
++}
++
++// collect layers + script bindings, and keep script-toggled hidden objects parseable
++std::vector<SceneScriptLayer> CollectScriptLayers(nlohmann::json& objects) {
++    std::vector<SceneScriptLayer> layers;
++    for (auto& obj : objects) {
++        if (! obj.is_object()) continue;
++        SceneScriptLayer l;
++        if (obj.contains("id") && obj.at("id").is_number()) l.id = obj.at("id").get<i32>();
++        if (obj.contains("parent") && obj.at("parent").is_number())
++            l.parentId = obj.at("parent").get<i32>();
++        if (obj.contains("name") && obj.at("name").is_string())
++            l.name = obj.at("name").get<std::string>();
++        for (const char* k : { "image", "text", "particle", "sound", "light", "model" }) {
++            if (obj.contains(k) && ! obj.at(k).is_null()) {
++                l.kind = k;
++                break;
++            }
++        }
++        ScriptReadVec(ScriptPropValue(obj, "origin"), l.origin);
++        ScriptReadVec(ScriptPropValue(obj, "scale"), l.scale);
++        ScriptReadVec(ScriptPropValue(obj, "angles"), l.angles);
++        ScriptReadVec(ScriptPropValue(obj, "color"), l.color);
++        ScriptReadVec(ScriptPropValue(obj, "size"), l.size);
++        if (auto* a = ScriptPropValue(obj, "alpha"); a && a->is_number()) l.alpha = a->get<float>();
++        if (auto* v = ScriptPropValue(obj, "visible"); v && v->is_boolean()) l.visible = v->get<bool>();
++        if (auto* t = ScriptPropValue(obj, "text"); t && t->is_string()) l.text = t->get<std::string>();
++
++        for (auto it = obj.begin(); it != obj.end(); ++it) {
++            const auto& v = it.value();
++            if (! v.is_object() || ! v.contains("script") || ! v.at("script").is_string()) continue;
++            SceneScriptBinding b;
++            b.property = it.key();
++            b.source   = v.at("script").get<std::string>();
++            if (v.contains("scriptproperties")) b.scriptProperties = v.at("scriptproperties").dump();
++            l.bindings.push_back(std::move(b));
++        }
++        // a layer hidden at start but shown by its script must still be loaded;
++        // it starts hidden through SceneNode::SetVisible on the first frame
++        bool visible_scripted = false;
++        for (const auto& b : l.bindings)
++            if (b.property == "visible") visible_scripted = true;
++        if (visible_scripted && ! l.visible && obj.at("visible").is_object()) {
++            obj["visible"]["value"] = true;
++        }
++        layers.push_back(std::move(l));
++    }
++    return layers;
++}
+ } // namespace
+ 
+ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std::string& buf,
+                                             fs::VFS& vfs, audio::SoundManager& sm) {
+     nlohmann::json json;
+     if (! PARSE_JSON(buf, json)) return nullptr;
++    if (! m_user_props.empty() && ! std::getenv("WE_NO_USERPROPS")) {
++        auto props = nlohmann::json::parse(m_user_props, nullptr, false);
++        if (! props.is_discarded() && props.is_object()) {
++            int n = ResolveUserProperties(json, props);
++            if (n > 0) LOG_INFO("applied %d user property values", n);
++        }
++    }
+     wpscene::WPScene sc;
+     sc.FromJson(json);
+     //	LOG_INFO(nlohmann::json(sc).dump(4));
+@@ -1109,6 +1295,45 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+ 
+     std::vector<WPObjectVar> wp_objs;
+ 
++    // raw transforms of every object, for parent links (groups have no other node)
++    struct RawTrans {
++        i32                  parent { -1 };
++        std::array<float, 3> o { 0.0f, 0.0f, 0.0f }, s { 1.0f, 1.0f, 1.0f }, a { 0.0f, 0.0f, 0.0f };
++    };
++    std::unordered_map<i32, RawTrans> raw_trans;
++    if (json.contains("objects") && json.at("objects").is_array()) {
++        for (const auto& obj : json.at("objects")) {
++            if (! obj.is_object() || ! obj.contains("id") || ! obj.at("id").is_number()) continue;
++            RawTrans r;
++            if (obj.contains("parent") && obj.at("parent").is_number())
++                r.parent = obj.at("parent").get<i32>();
++            ScriptReadVec(ScriptPropValue(obj, "origin"), r.o);
++            ScriptReadVec(ScriptPropValue(obj, "scale"), r.s);
++            ScriptReadVec(ScriptPropValue(obj, "angles"), r.a);
++            raw_trans[obj.at("id").get<i32>()] = r;
++        }
++    }
++
++    // text objects become image objects backed by generated textures
++    std::unordered_map<i32, TextLayerSpec> text_specs;
++    if (json.contains("objects") && ! std::getenv("WE_NO_TEXT")) {
++        try {
++            text_specs = InjectTextLayers(json.at("objects"), vfs);
++        } catch (const std::exception& e) {
++            LOG_ERROR("text: %s", e.what());
++        }
++    }
++
++    std::vector<SceneScriptLayer> script_layers;
++    if (m_scripts_enabled && json.contains("objects") && json.at("objects").is_array()) {
++        try {
++            script_layers = CollectScriptLayers(json.at("objects"));
++        } catch (const std::exception& e) {
++            LOG_ERROR("scenescript: collect failed: %s", e.what());
++            script_layers.clear();
++        }
++    }
++
+     for (auto& obj : json.at("objects")) {
+         if (obj.contains("image") && ! obj.at("image").is_null()) {
+             AddWPObject<wpscene::WPImageObject>(wp_objs, obj, vfs);
+@@ -1158,6 +1383,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+     WPShaderParser::InitGlslang();
+ 
+     for (WPObjectVar& obj : wp_objs) {
++        try {
+         std::visit(visitor::overload {
+                        [&context](wpscene::WPImageObject& obj) {                           
+                             ParseImageObj(context, obj);
+@@ -1173,8 +1399,169 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+                        },
+                    },
+                    obj);
++        } catch (const std::exception& e) {
++            LOG_ERROR("scene object threw while loading, skipped: %s", e.what());
++        }
+     }
+ 
+     WPShaderParser::FinalGlslang();
++
++    for (const auto& [id, spec] : text_specs) context.scene->textTextures[id] = spec.texName;
++    if (! text_specs.empty())
++        context.scene->textLayers =
++            std::make_shared<std::unordered_map<i32, TextLayerSpec>>(std::move(text_specs));
++
++    // parent links: a child's origin/scale/angles are relative to its parent
++    if (! std::getenv("WE_NO_PARENT")) {
++        std::set<i32> parents;
++        for (const auto& [id, r] : raw_trans)
++            if (r.parent >= 0) parents.insert(r.parent);
++        // transform-only nodes for parents that are not drawn (groups, text, ...)
++        for (i32 pid : parents) {
++            auto& sn = context.script_nodes[pid];
++            if (sn.trans != nullptr) continue;
++            auto it = raw_trans.find(pid);
++            if (it == raw_trans.end()) continue;
++            const auto& r = it->second;
++            auto node = std::make_shared<SceneNode>(Vector3f(r.o.data()), Vector3f(r.s.data()),
++                                                    Vector3f(r.a.data()));
++            context.scene->groupNodes.push_back(node);
++            sn.trans = node.get();
++            sn.all.push_back(node.get());
++        }
++        int linked = 0;
++        for (const auto& [id, r] : raw_trans) {
++            if (r.parent < 0 || r.parent == id) continue;
++            auto ci = context.script_nodes.find(id);
++            auto pi = context.script_nodes.find(r.parent);
++            if (ci == context.script_nodes.end() || pi == context.script_nodes.end()) continue;
++            if (ci->second.trans == nullptr || pi->second.trans == nullptr) continue;
++            if (! ci->second.can_hide) continue; // fullscreen / compose layers stay global
++            // guard against cycles
++            bool cycle = false;
++            for (i32 a = r.parent, n = 0; a >= 0 && n < 64; n++) {
++                if (a == id) {
++                    cycle = true;
++                    break;
++                }
++                auto ai = raw_trans.find(a);
++                a       = ai == raw_trans.end() ? -1 : ai->second.parent;
++            }
++            if (cycle) continue;
++            ci->second.trans->SetTransParent(pi->second.trans);
++            linked++;
++        }
++        if (linked > 0) LOG_INFO("linked %d child objects to their parents", linked);
++    }
++
++    // keyframe animations of layer properties
++    if (json.contains("objects") && json.at("objects").is_array() && ! std::getenv("WE_NO_ANIM")) {
++        for (const auto& obj : json.at("objects")) {
++            if (! obj.is_object() || ! obj.contains("id") || ! obj.at("id").is_number()) continue;
++            auto sn = context.script_nodes.find(obj.at("id").get<i32>());
++            if (sn == context.script_nodes.end() || sn->second.trans == nullptr) continue;
++            using P = SceneAnimTrack::Prop;
++            for (auto [key, prop] : { std::pair { "alpha", P::Alpha },
++                                      std::pair { "origin", P::Origin },
++                                      std::pair { "scale", P::Scale },
++                                      std::pair { "angles", P::Angles },
++                                      std::pair { "color", P::Color } }) {
++                if (! obj.contains(key) || ! obj.at(key).is_object()) continue;
++                const auto& pj = obj.at(key);
++                if (! pj.contains("animation") || ! pj.at("animation").is_object()) continue;
++                const auto&    an = pj.at("animation");
++                SceneAnimTrack tr;
++                tr.prop = prop;
++                if (an.contains("options") && an.at("options").is_object()) {
++                    const auto& op = an.at("options");
++                    if (op.contains("fps") && op.at("fps").is_number()) tr.fps = op.at("fps").get<float>();
++                    if (op.contains("length") && op.at("length").is_number())
++                        tr.length = op.at("length").get<float>();
++                    if (op.contains("mode") && op.at("mode").is_string()) {
++                        auto m  = op.at("mode").get<std::string>();
++                        tr.mode = m == "single" ? SceneAnimTrack::Mode::Single
++                                  : m == "mirror" ? SceneAnimTrack::Mode::Mirror
++                                                  : SceneAnimTrack::Mode::Loop;
++                    }
++                }
++                bool any = false;
++                for (usize c = 0; c < 3; c++) {
++                    std::string ck = "c" + std::to_string(c);
++                    if (! an.contains(ck) || ! an.at(ck).is_array()) continue;
++                    for (const auto& k : an.at(ck)) {
++                        if (! k.is_object() || ! k.contains("frame") || ! k.contains("value")) continue;
++                        if (! k.at("frame").is_number() || ! k.at("value").is_number()) continue;
++                        SceneAnimKey key2;
++                        key2.frame = k.at("frame").get<float>();
++                        key2.value = k.at("value").get<float>();
++                        auto handle = [&](const char* name, float& x, float& y, bool& on) {
++                            if (! k.contains(name) || ! k.at(name).is_object()) return;
++                            const auto& h = k.at(name);
++                            on = h.value("enabled", false);
++                            if (h.contains("x") && h.at("x").is_number()) x = h.at("x").get<float>();
++                            if (h.contains("y") && h.at("y").is_number()) y = h.at("y").get<float>();
++                        };
++                        handle("front", key2.frontX, key2.frontY, key2.frontOn);
++                        handle("back", key2.backX, key2.backY, key2.backOn);
++                        tr.channels[c].push_back(key2);
++                    }
++                    std::sort(tr.channels[c].begin(), tr.channels[c].end(),
++                              [](const auto& a, const auto& b) { return a.frame < b.frame; });
++                    any = any || ! tr.channels[c].empty();
++                }
++                if (! any) continue;
++                tr.trans  = sn->second.trans;
++                tr.mats   = sn->second.mats;
++                tr.offset = sn->second.offset;
++                ScriptReadVec(ScriptPropValue(obj, "origin"), tr.origin);
++                ScriptReadVec(ScriptPropValue(obj, "scale"), tr.scale);
++                ScriptReadVec(ScriptPropValue(obj, "angles"), tr.angles);
++                ScriptReadVec(ScriptPropValue(obj, "color"), tr.color);
++                if (auto* a = ScriptPropValue(obj, "alpha"); a && a->is_number()) tr.alpha = a->get<float>();
++                context.scene->animTracks.push_back(std::move(tr));
++            }
++        }
++        if (! context.scene->animTracks.empty())
++            LOG_INFO("%zu keyframe animations", context.scene->animTracks.size());
++    }
++
++    // debugging aid: WE_DEBUG_ONLY="id,id" draws only those objects
++    if (const char* only = std::getenv("WE_DEBUG_ONLY"); only && *only) {
++        std::set<i32>     keep;
++        std::stringstream ss(only);
++        std::string       tok;
++        while (std::getline(ss, tok, ',')) keep.insert(std::atoi(tok.c_str()));
++        for (auto& [id, sn] : context.script_nodes)
++            if (! keep.count(id))
++                for (auto* n : sn.all) n->SetVisible(false);
++    }
++
++    if (const char* hide = std::getenv("WE_DEBUG_HIDE"); hide && *hide) {
++        std::stringstream ss(hide);
++        std::string       tok;
++        while (std::getline(ss, tok, ',')) {
++            auto it = context.script_nodes.find(std::atoi(tok.c_str()));
++            if (it != context.script_nodes.end())
++                for (auto* n : it->second.all) n->SetVisible(false);
++        }
++    }
++
++    if (m_scripts_enabled) {
++        usize nbind = 0;
++        for (auto& l : script_layers) {
++            nbind += l.bindings.size();
++            if (auto it = context.script_nodes.find(l.id); it != context.script_nodes.end()) {
++                l.transNode       = it->second.trans;
++                l.matNodes        = it->second.mats;
++                l.translateOffset = it->second.offset;
++                l.allNodes        = it->second.all;
++            }
++        }
++        context.scene->scriptsEnabled = nbind > 0;
++        context.scene->scriptLayers   = std::move(script_layers);
++        LOG_INFO("scenescript: %zu layers, %zu script bindings",
++                 context.scene->scriptLayers.size(),
++                 nbind);
++    }
+     return context.scene;
+ }
+diff --git a/src/WPSceneParser.hpp b/src/WPSceneParser.hpp
+index d5075fd..df8a549 100644
+--- a/src/WPSceneParser.hpp
++++ b/src/WPSceneParser.hpp
+@@ -10,5 +10,13 @@ public:
+     WPSceneParser()  = default;
+     ~WPSceneParser() = default;
+     std::shared_ptr<Scene> Parse(std::string_view scene_id, const std::string&, fs::VFS&, audio::SoundManager&) override;
++
++    void SetScriptsEnabled(bool v) { m_scripts_enabled = v; }
++    void SetUserProperties(std::string json) { m_user_props = std::move(json); }
++    bool ScriptsEnabled() const { return m_scripts_enabled; }
++
++private:
++    bool        m_scripts_enabled { false };
++    std::string m_user_props;
+ };
+ } // namespace wallpaper
+diff --git a/src/WPShaderParser.cpp b/src/WPShaderParser.cpp
+index 7c3eaec..e560280 100644
+--- a/src/WPShaderParser.cpp
++++ b/src/WPShaderParser.cpp
+@@ -283,12 +283,65 @@ inline std::string Preprocessor(const std::string& in_src, ShaderType type, cons
+ 
+     std::string src = wallpaper::WPShaderParser::PreShaderHeader(in_src, combos, type);
+ 
++    // "#require LightingV1": Wallpaper Engine generates PerformLighting_V1 itself;
++    // provide an equivalent built on ComputePBRLightShadow (common_pbr_2.h) and the
++    // light uniforms this renderer fills in (g_LightsPosition / g_LightsColorPremultiplied)
++    if (auto pos = src.find("#require LightingV1"); pos != std::string::npos &&
++                                                    src.find("ComputePBRLightShadow") != std::string::npos) {
++        std::string impl;
++        if (src.find("g_LightsPosition") == std::string::npos)
++            impl += "uniform vec4 g_LightsPosition[4];\n";
++        if (src.find("g_LightsColorPremultiplied") == std::string::npos)
++            impl += "uniform vec4 g_LightsColorPremultiplied[3];\n";
++        impl += R"GLSL(
++vec3 ComputePBRLightShadow(vec3 N, vec3 L, vec3 V, vec3 albedo, vec3 lightColor,
++    float radius, float exponent, vec3 specularTint, vec3 baseReflectance, float roughness, float metallic,
++    float shadowFactor);
++vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 N, vec3 V, vec3 specularTint, vec3 f0,
++                        float roughness, float metallic)
++{
++    vec3 result = vec3(0.0, 0.0, 0.0);
++    for (int i = 0; i < 3; ++i) {
++        vec3 color = g_LightsColorPremultiplied[i].rgb;
++        if (dot(color, color) <= 0.0) continue;
++        float radius = g_LightsColorPremultiplied[i].w > 0.0 ? g_LightsColorPremultiplied[i].w : 100000.0;
++        vec3 L = g_LightsPosition[i].xyz - worldPos;
++        result += ComputePBRLightShadow(N, L, V, albedo, color, radius, 1.0, specularTint, f0,
++                                        roughness, metallic, 1.0);
++    }
++    return result;
++}
++vec3 PerformLighting_V1(vec3 worldPos, vec3 shadowWorldPos, float shadowW, vec3 albedo, vec3 N, vec3 V,
++                        vec3 specularTint, vec3 f0, float roughness, float metallic)
++{
++    return PerformLighting_V1(worldPos, albedo, N, V, specularTint, f0, roughness, metallic);
++}
++)GLSL";
++        auto eol = src.find('\n', pos);
++        src.replace(pos, (eol == std::string::npos ? src.size() : eol) - pos, impl);
++    }
++
+     // workaround #require directive
+     {
+         std::regex re_require("(^|\r?\n)#require (.+)(\r?\n)");
+         src = std::regex_replace(src, re_require, "$1//#require $2$3");
+     }
+ 
++    // "input" is a reserved word in GLSL but used as a name by some workshop shaders
++    if (src.find("input") != std::string::npos) {
++        static const std::regex re_input("\\binput\\b");
++        src = std::regex_replace(src, re_input, "we_input");
++    }
++    if (src.find("active") != std::string::npos) {
++        static const std::regex re_active("\\bactive\\b");
++        src = std::regex_replace(src, re_active, "we_active");
++    }
++    // common_softblending.h uses SOFTBLEND_DEPTH_SAMPLER, which shaders only define
++    // when SOFTBLENDING is on: give it a harmless fallback otherwise
++    if (auto pos = src.find("uniform float g_SoftBlendDistance"); pos != std::string::npos) {
++        src.insert(pos, "#ifndef SOFTBLEND_DEPTH_SAMPLER\n#define SOFTBLEND_DEPTH_SAMPLER g_Texture0\n#endif\n");
++    }
++
+     glslang::TShader::ForbidIncluder includer;
+     glslang::TShader                 shader(ToGLSL(type));
+     const EShMessages emsg { (EShMessages)(EShMsgDefault | EShMsgSpvRules | EShMsgRelaxedErrors |
+diff --git a/src/WPShaderValueUpdater.cpp b/src/WPShaderValueUpdater.cpp
+index 4a1025e..3920e02 100644
+--- a/src/WPShaderValueUpdater.cpp
++++ b/src/WPShaderValueUpdater.cpp
+@@ -235,6 +235,16 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* pNode, sprite_map_t& sprite
+         updateOp(G_LP, lights);
+         updateOp(G_LCP, lights_color);
+     }
++
++    // experimental SceneScript: color / alpha driven by scripts
++    if (! m_colorOverride.empty()) {
++        auto it = m_colorOverride.find(pNode);
++        if (it != m_colorOverride.end()) {
++            const auto& c = it->second;
++            updateOp("g_Color4", c);
++            updateOp("g_UserAlpha", c[3]);
++        }
++    }
+ }
+ 
+ void WPShaderValueUpdater::SetNodeData(void* nodeAddr, const WPShaderValueData& data) {
+diff --git a/src/WPShaderValueUpdater.hpp b/src/WPShaderValueUpdater.hpp
+index 3d5729c..4329001 100644
+--- a/src/WPShaderValueUpdater.hpp
++++ b/src/WPShaderValueUpdater.hpp
+@@ -78,6 +78,9 @@ public:
+     void SetCameraParallax(const WPCameraParallax& value) { m_parallax = value; }
+ 
+     void SetScreenSize(i32 w, i32 h) override { m_screen_size = { (float)w, (float)h }; }
++    void SetColorOverride(SceneNode* node, const std::array<float, 4>& rgba) override {
++        m_colorOverride[node] = rgba;
++    }
+ 
+ private:
+     Scene*               m_scene;
+@@ -96,5 +99,6 @@ private:
+ 
+     Map<void*, WPShaderValueData> m_nodeDataMap;
+     Map<void*, WPUniformInfo>     m_nodeUniformInfoMap;
++    Map<void*, std::array<float, 4>> m_colorOverride;
+ };
+ } // namespace wallpaper
+diff --git a/src/WPSoundParser.cpp b/src/WPSoundParser.cpp
+index 0c58466..4495cb5 100644
+--- a/src/WPSoundParser.cpp
++++ b/src/WPSoundParser.cpp
+@@ -1,3 +1,4 @@
++#include <cstring>
+ #include "WPSoundParser.hpp"
+ #include "Audio/SoundManager.h"
+ #include "Fs/VFS.h"
+@@ -36,15 +37,23 @@ public:
+     virtual ~WPSoundStream() = default;
+ 
+     uint64_t NextPcmData(void* pData, uint32_t frameCount) override {
++        // a sound object without (readable) files plays silence
++        auto silence = [&]() -> uint64_t {
++            std::memset(pData, 0, (usize)frameCount * m_desc.channels * sizeof(float));
++            return frameCount;
++        };
++        if (m_soundPaths.empty()) return silence();
+         // first
+         if (! m_curActive) {
+             Switch();
++            if (! m_curActive) return silence();
+         }
+ 
+         // loop
+         uint64_t frameReads = m_curActive->NextPcmData(pData, frameCount);
+         if (frameReads == 0) {
+             Switch();
++            if (! m_curActive) return silence();
+             frameReads = m_curActive->NextPcmData(pData, frameCount);
+         }
+         // volume
+@@ -59,13 +68,14 @@ public:
+     };
+     void PassDesc(const Desc& d) override { m_desc = d; }
+     void Switch() {
++        if (m_soundPaths.empty()) return;
+         std::string path = m_soundPaths[LoopIndex()];
+         // LOG_INFO("Switch to audio file: %s", path.c_str());
+         m_curActive = audio::CreateSoundStream(vfs.Open("/assets/" + path), m_desc);
+     }
+     uint32_t LoopIndex() {
+         m_curIndex++;
+-        if (m_curIndex == m_soundPaths.size()) m_curIndex = 0;
++        if (m_curIndex >= m_soundPaths.size()) m_curIndex = 0;
+         return m_curIndex;
+     }
+ 
+diff --git a/src/WPTexImageParser.cpp b/src/WPTexImageParser.cpp
+index ec396e4..1d26b04 100644
+--- a/src/WPTexImageParser.cpp
++++ b/src/WPTexImageParser.cpp
+@@ -110,7 +110,10 @@ void LoadHeader(fs::IBinaryStream& file, ImageHeader& header) {
+ 
+     header.count = file.ReadInt32();
+ 
+-    if (header.extraHeader["texb"].val == 3) header.type = static_cast<ImageType>(file.ReadInt32());
++    const i32 texb = header.extraHeader["texb"].val;
++    if (texb >= 3) header.type = static_cast<ImageType>(file.ReadInt32());
++    // TEXB0004 adds an "is mp4 video" flag after the image type
++    if (texb >= 4) header.extraHeader["texb_mp4"].val = file.ReadInt32();
+ }
+ 
+ void SetHeaderPow2(ImageHeader& header, i32 mip_0_w, i32 mip_0_h) {
+@@ -185,15 +188,38 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
+                 }
+             }
+             // is image container
+-            if (img.header.extraHeader["texb"].val == 3 && img.header.type != ImageType::UNKNOWN) {
+-                int32_t w, h, n;
++            if (img.header.extraHeader["texb"].val >= 3 && img.header.type != ImageType::UNKNOWN) {
++                int32_t w = 0, h = 0, n = 0;
+                 auto*   data =
+                     stbi_load_from_memory((const unsigned char*)result, src_size, &w, &h, &n, 4);
+-                mipmap.data = ImageDataPtr((uint8_t*)data, [](uint8_t* data) {
++                if (data == nullptr || w <= 0 || h <= 0) {
++                    LOG_ERROR("tex %s: embedded image could not be decoded", name.c_str());
++                    if (data) stbi_image_free(data);
++                    delete[] result;
++                    return nullptr;
++                }
++                mipmap.data   = ImageDataPtr((uint8_t*)data, [](uint8_t* data) {
+                     stbi_image_free((unsigned char*)data);
+                 });
+-                src_size    = w * h * 4;
++                mipmap.width  = w;
++                mipmap.height = h;
++                if (i_mipmap == 0) {
++                    img_slot.width  = w;
++                    img_slot.height = h;
++                }
++                src_size = w * h * 4;
++                // decoded data is always RGBA8
++                img.header.format = TextureFormat::RGBA8;
+             } else {
++                // raw RGBA8 must hold the whole mip level, otherwise the GPU copy
++                // reads past the buffer (VK_ERROR_DEVICE_LOST)
++                if (img.header.format == TextureFormat::RGBA8 &&
++                    (i64)src_size < (i64)mipmap.width * mipmap.height * 4) {
++                    LOG_ERROR("tex %s: data too small for %dx%d, skipped", name.c_str(),
++                              mipmap.width, mipmap.height);
++                    delete[] result;
++                    return nullptr;
++                }
+                 mipmap.data = ImageDataPtr(new uint8_t[(usize)src_size], [](uint8_t* data) {
+                     delete[] data;
+                 });
+diff --git a/standalone_view/qmlviewer.cpp b/standalone_view/qmlviewer.cpp
+index efb9b55..ecd2fc0 100644
+--- a/standalone_view/qmlviewer.cpp
++++ b/standalone_view/qmlviewer.cpp
+@@ -1,3 +1,4 @@
++#include <QTimer>
+ #include "SceneBackend.hpp"
+ #include <QtGlobal>
+ #include <QGuiApplication>
+@@ -30,12 +31,31 @@ int main(int argc, char** argv) {
+     scenebackend::SceneObject* sv  = obj->findChild<scenebackend::SceneObject*>();
+     if (program.get<bool>(OPT_VALID_LAYER)) sv->enableVulkanValid();
+     if (program.get<bool>(OPT_GRAPHVIZ)) sv->enableGenGraphviz();
++    sv->setProperty("scripts", qEnvironmentVariableIsSet("WE_SCRIPTS"));
+     sv->setProperty("assets", QUrl::fromLocalFile(program.get<std::string>(ARG_ASSETS).c_str()));
+     sv->setProperty("source", QUrl::fromLocalFile(program.get<std::string>(ARG_SCENE).c_str()));
+     sv->setProperty("fps", program.get<int32_t>(OPT_FPS));
+     sv->setAcceptMouse(true);
+     sv->setAcceptHover(true);
+ 
++    QObject::connect(sv, &scenebackend::SceneObject::firstFrame, []() { qInfo("WEDEBUG first frame"); });
+     view.show();
++    if (qEnvironmentVariableIsSet("WE_SHOT")) {
++        QString path = qEnvironmentVariable("WE_SHOT");
++        int     ms   = qEnvironmentVariableIntValue("WE_SHOT_MS");
++        int series = qEnvironmentVariableIntValue("WE_SHOT_SERIES");
++        if (series > 1) {
++            for (int k = 0; k < series; k++) {
++                QTimer::singleShot((ms > 0 ? ms : 6000) + k * 700, [&view, path, k, series]() {
++                    view.grabWindow().save(path + QString(".%1.png").arg(k));
++                    if (k == series - 1) QGuiApplication::quit();
++                });
++            }
++        } else
++        QTimer::singleShot(ms > 0 ? ms : 6000, [&view, path]() {
++            view.grabWindow().save(path);
++            QGuiApplication::quit();
++        });
++    }
+     return QGuiApplication::exec();
+ }
