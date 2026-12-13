@@ -517,9 +517,11 @@ class SettingsDialog(QDialog):
                                     value=v["Speed"], suffix="×")
         fl.addRow("Швидкість відтворення:", self.speed)
         self.display = QComboBox()
-        self.display.addItems(["Зберегти пропорції", "Масштабувати й обрізати", "Розтягнути"])
+        self.display.addItems(["Вписати (чорні смуги)", "Заповнити й обрізати краї (як у Wallpaper Engine)", "Розтягнути"])
         self.display.setCurrentIndex(v["DisplayMode"])
-        fl.addRow("Розміщення відео:", self.display)
+        fl.addRow("Розміщення шпалер:", self.display)
+        self.display.setToolTip("Як показувати шпалери, пропорції яких не збігаються з екраном "
+                                "(наприклад, 21:9 на моніторі 16:9)")
         self.rotation = QComboBox()
         for deg in (0, 90, 180, 270):
             self.rotation.addItem(f"{deg}°", deg)

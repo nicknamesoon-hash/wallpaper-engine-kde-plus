@@ -361,7 +361,7 @@ def open_store_page() -> bool:
 PLUGIN_SETTINGS = {
     "Fps": ("int", 15),
     "Speed": ("float", 1.0),
-    "DisplayMode": ("int", 0),          # 0 aspect, 1 crop, 2 scale
+    "DisplayMode": ("int", 1),          # 0 fit, 1 crop/fill (WE default), 2 stretch
     "Rotation": ("int", 0),
     "VideoBackend": ("int", 0),         # 0 QtMultimedia, 1 mpv
     "MouseInput": ("bool", True),

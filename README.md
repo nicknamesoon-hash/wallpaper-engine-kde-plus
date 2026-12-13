@@ -44,6 +44,10 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
 - **Faster load for large scenes.** The staging buffer now grows geometrically, so a heavy
   particle scene compiles its render graph in 19 s instead of more than 150 s.
 - **Sound.** A missing or empty sound stream now plays silence instead of crashing.
+- **Non-standard scene sizes** (for example 21:9 scenes on a 16:9 screen). *Crop/fill*, which
+  is how Wallpaper Engine itself shows scenes, is now the default display mode. In *fit* mode the
+  final pass draws only the scene rectangle, so the bars stay clean black instead of showing
+  off-scene layers and the scene's clear color.
 
 ### SceneScript (experimental, off by default)
 - A QJSEngine runtime that runs the wallpaper's ES-module scripts, with a 2 s watchdog.
@@ -134,6 +138,7 @@ The viewer reads these debug environment variables:
 | `WE_SHOT=file.png` | Save a screenshot after `WE_SHOT_MS` |
 | `WE_DEBUG_ONLY=id,id` / `WE_DEBUG_HIDE=id,id` | Draw only, or hide, these layers |
 | `WE_EXIT_AFTER_PARSE=1` | Exit right after the scene is parsed |
+| `WE_FILL=0/1/2` | Display mode: stretch, fit or crop (default crop) |
 | `WE_NO_ANIM`, `WE_NO_TEXT`, `WE_NO_PARENT`, `WE_NO_USERPROPS`, `WE_NO_PUPPET_ANIM` | Turn off one feature for A/B tests |
 
 ## Known issues

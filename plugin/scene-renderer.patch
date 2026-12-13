@@ -2531,8 +2531,78 @@ index 56abdf5..790d017 100644
          std::vector<std::string> textures;
          std::string              output;
          sprite_map_t             sprites_map;
+diff --git a/src/VulkanRender/FinPass.cpp b/src/VulkanRender/FinPass.cpp
+index 3c38c90..955a29e 100644
+--- a/src/VulkanRender/FinPass.cpp
++++ b/src/VulkanRender/FinPass.cpp
+@@ -1,4 +1,6 @@
+ #include "FinPass.hpp"
++#include <algorithm>
++#include <cmath>
+ #include "Vulkan/Shader.hpp"
+ #include "Resource.hpp"
+ #include "PassCommon.hpp"
+@@ -90,6 +92,10 @@ void FinPass::setPresent(ImageParameters img) { m_desc.vk_present = img; }
+ void FinPass::setPresentLayout(VkImageLayout layout) { m_desc.present_layout = layout; }
+ void FinPass::setPresentFormat(VkFormat format) { m_desc.present_format = format; }
+ void FinPass::setPresentQueueIndex(uint32_t i) { m_desc.present_queue_index = i; }
++void FinPass::setContentFraction(float fx, float fy) {
++    m_content_fx = std::clamp(fx, 0.0f, 1.0f);
++    m_content_fy = std::clamp(fy, 0.0f, 1.0f);
++}
+ 
+ void FinPass::prepare(Scene& scene, const Device& device, RenderingResources& rr) {
+     {
+@@ -176,7 +182,10 @@ void FinPass::prepare(Scene& scene, const Device& device, RenderingResources& rr
+ 
+     {
+         auto& sc           = scene.clearColor;
+-        m_desc.clear_value = VkClearValue { { sc[0], sc[1], sc[2], 1.0f } };
++        (void)sc;
++        // Only letterbox bars are ever cleared here (the scene quad covers the rest):
++        // keep them black instead of the scene's clear color.
++        m_desc.clear_value = VkClearValue { { 0.0f, 0.0f, 0.0f, 1.0f } };
+     }
+     setPrepared();
+ }
+@@ -269,7 +278,11 @@ void FinPass::execute(const Device& device, RenderingResources& rr) {
+         .minDepth = 0.0f,
+         .maxDepth = 1.0f,
+     };
+-    VkRect2D scissor { { 0, 0 }, { outext.width, outext.height } };
++    // Aspect-fit: draw only the scene rectangle; the rest stays cleared (letterbox).
++    uint32_t sw = std::max<uint32_t>(1, (uint32_t)std::lround(outext.width * m_content_fx));
++    uint32_t sh = std::max<uint32_t>(1, (uint32_t)std::lround(outext.height * m_content_fy));
++    VkRect2D scissor { { (int32_t)((outext.width - sw) / 2), (int32_t)((outext.height - sh) / 2) },
++                       { sw, sh } };
+     cmd.SetViewport(0, viewport);
+     cmd.SetScissor(0, scissor);
+ 
+diff --git a/src/VulkanRender/FinPass.hpp b/src/VulkanRender/FinPass.hpp
+index bf00b41..2d42631 100644
+--- a/src/VulkanRender/FinPass.hpp
++++ b/src/VulkanRender/FinPass.hpp
+@@ -41,13 +41,17 @@ public:
+     void setPresentLayout(VkImageLayout);
+     void setPresentFormat(VkFormat);
+     void setPresentQueueIndex(uint32_t);
++    // Fraction of the output covered by the scene (letterbox in aspect-fit mode).
++    void setContentFraction(float fx, float fy);
+ 
+     void prepare(Scene&, const Device&, RenderingResources&) override;
+     void execute(const Device&, RenderingResources&) override;
+     void destory(const Device&, RenderingResources&) override;
+ 
+ private:
+-    Desc m_desc;
++    Desc  m_desc;
++    float m_content_fx { 1.0f };
++    float m_content_fy { 1.0f };
+ };
+ 
+ } // namespace vulkan
 diff --git a/src/VulkanRender/VulkanRender.cpp b/src/VulkanRender/VulkanRender.cpp
-index 9fb7776..95e789b 100644
+index 9fb7776..e4ba9aa 100644
 --- a/src/VulkanRender/VulkanRender.cpp
 +++ b/src/VulkanRender/VulkanRender.cpp
 @@ -101,6 +101,11 @@ bool VulkanRender::inited() const { return pImpl->m_inited; }
@@ -2547,6 +2617,20 @@ index 9fb7776..95e789b 100644
  void VulkanRender::clearLastRenderGraph() { pImpl->clearLastRenderGraph(); };
  void VulkanRender::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
      pImpl->compileRenderGraph(scene, rg);
+@@ -479,6 +484,13 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
+     gCam.Update();
+     gPerCam.Update();
+     scene.UpdateLinkedCamera("global");
++    if (m_finpass) {
++        // In aspect-fit mode the camera sees more than the scene: mask the outside.
++        if (fillmode == FillMode::ASPECTFIT)
++            m_finpass->setContentFraction((float)(sw / gCam.Width()), (float)(sh / gCam.Height()));
++        else
++            m_finpass->setContentFraction(1.0f, 1.0f);
++    }
+ }
+ 
+ void VulkanRender::Impl::clearLastRenderGraph() {
 diff --git a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp b/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
 index 031fb74..35c9be7 100644
 --- a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
@@ -3563,7 +3647,7 @@ index ec396e4..1d26b04 100644
                      delete[] data;
                  });
 diff --git a/standalone_view/qmlviewer.cpp b/standalone_view/qmlviewer.cpp
-index efb9b55..ecd2fc0 100644
+index efb9b55..f04cbbf 100644
 --- a/standalone_view/qmlviewer.cpp
 +++ b/standalone_view/qmlviewer.cpp
 @@ -1,3 +1,4 @@
@@ -3571,7 +3655,7 @@ index efb9b55..ecd2fc0 100644
  #include "SceneBackend.hpp"
  #include <QtGlobal>
  #include <QGuiApplication>
-@@ -30,12 +31,31 @@ int main(int argc, char** argv) {
+@@ -30,12 +31,32 @@ int main(int argc, char** argv) {
      scenebackend::SceneObject* sv  = obj->findChild<scenebackend::SceneObject*>();
      if (program.get<bool>(OPT_VALID_LAYER)) sv->enableVulkanValid();
      if (program.get<bool>(OPT_GRAPHVIZ)) sv->enableGenGraphviz();
@@ -3579,6 +3663,7 @@ index efb9b55..ecd2fc0 100644
      sv->setProperty("assets", QUrl::fromLocalFile(program.get<std::string>(ARG_ASSETS).c_str()));
      sv->setProperty("source", QUrl::fromLocalFile(program.get<std::string>(ARG_SCENE).c_str()));
      sv->setProperty("fps", program.get<int32_t>(OPT_FPS));
++    if (qEnvironmentVariableIsSet("WE_FILL")) sv->setProperty("fillMode", qEnvironmentVariableIntValue("WE_FILL"));
      sv->setAcceptMouse(true);
      sv->setAcceptHover(true);
  

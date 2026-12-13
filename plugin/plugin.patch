@@ -1,7 +1,18 @@
 diff --git a/plugin/contents/config/main.xml b/plugin/contents/config/main.xml
-index 4fdd457..838499e 100644
+index 4fdd457..85bbb8f 100644
 --- a/plugin/contents/config/main.xml
 +++ b/plugin/contents/config/main.xml
+@@ -23,8 +23,8 @@
+       <default>black</default>
+     </entry>
+     <entry name="DisplayMode" type="Int">
+-      <label>Video display mode</label>
+-      <default>0</default>
++      <label>Display mode (0 fit, 1 crop/fill, 2 stretch)</label>
++      <default>1</default>
+     </entry>
+     <entry name="Rotation" type="Int">
+       <label>Wallpaper rotation in degrees</label>
 @@ -42,6 +42,14 @@
        <label>Pause when PC is on battery power</label>
        <default>false</default>
