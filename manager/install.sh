@@ -5,6 +5,7 @@ src="$(cd "$(dirname "$0")" && pwd)"
 dest="$HOME/.local/share/we-wallpaper-manager"
 mkdir -p "$dest" "$HOME/.local/share/applications" "$HOME/.local/bin"
 install -m644 "$src/we_backend.py" "$dest/we_backend.py"
+install -m644 "$src/we_props.py" "$dest/we_props.py"
 install -m755 "$src/we_manager.py" "$dest/we_manager.py"
 ln -sf "$dest/we_manager.py" "$HOME/.local/bin/we-wallpaper-manager"
 cat > "$HOME/.local/share/applications/we-wallpaper-manager.desktop" <<EOF

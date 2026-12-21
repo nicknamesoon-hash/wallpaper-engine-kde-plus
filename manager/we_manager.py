@@ -12,7 +12,7 @@ from PySide6.QtCore import (QAbstractListModel, QFileSystemWatcher, QModelIndex,
 from PySide6.QtGui import (QAction, QColor, QFont, QFontMetrics, QIcon, QImage, QImageReader,
                            QKeySequence, QMovie, QPainter, QPainterPath, QPalette, QPixmap)
 from PySide6.QtCore import QThread
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QMainWindow,
                                QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSizePolicy,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import we_backend as be  # noqa: E402
+import we_props as wprops  # noqa: E402
 
 APP_NAME = "Wallpaper Engine Manager"
 THUMB_W, THUMB_H = 240, 135
@@ -242,6 +243,7 @@ class CardDelegate(QStyledItemDelegate):
 # ====================================================================== details panel
 class DetailsPanel(QWidget):
     apply_requested = Signal(object)
+    options_requested = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -269,6 +271,9 @@ class DetailsPanel(QWidget):
         f.setBold(True)
         self.btn_apply.setFont(f)
         self.btn_apply.clicked.connect(lambda: self.wp and self.apply_requested.emit(self.wp))
+        self.btn_options = QPushButton(QIcon.fromTheme("configure"), "Параметри цих шпалер…")
+        self.btn_options.setToolTip("Налаштування, які передбачив автор: кольори, ефекти, годинник тощо")
+        self.btn_options.clicked.connect(lambda: self.wp and self.options_requested.emit(self.wp))
         self.btn_steam = QPushButton(QIcon.fromTheme("steam"), "Сторінка в Steam")
         self.btn_steam.setToolTip("Відкрити сторінку в Steam — там можна оцінити або відписатися")
         self.btn_steam.clicked.connect(lambda: self.wp and be.open_item_in_steam(self.wp.wid))
@@ -292,6 +297,7 @@ class DetailsPanel(QWidget):
         lay.addWidget(self.compat)
         lay.addStretch(1)
         lay.addWidget(self.btn_apply)
+        lay.addWidget(self.btn_options)
         lay.addLayout(btns)
         self.body = body
 
@@ -324,6 +330,7 @@ class DetailsPanel(QWidget):
         self.compat.setText(f"<b style='color:{color.name()}'>● {label}</b>"
                             f"<ul style='margin-left:-20px'>{notes}</ul>")
         self.btn_apply.setEnabled(wp.compat != be.COMPAT_NONE)
+        self.btn_options.setVisible(wp.type in ("scene", "web") and wprops.has_settings(wp))
 
         self.preview.clear()
         if wp.preview:
@@ -642,6 +649,253 @@ class SettingsDialog(QDialog):
         return self.gpu.currentData()
 
 
+# ====================================================================== wallpaper's own settings
+class ColorButton(QPushButton):
+    changed = Signal()
+
+    def __init__(self, value: str, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(90)
+        self.set_value(value)
+        self.clicked.connect(self._pick)
+
+    def set_value(self, value):
+        """value: "r g b" with components 0..1, as Wallpaper Engine stores it."""
+        try:
+            parts = [min(1.0, max(0.0, float(x))) for x in str(value).split()[:3]]
+        except ValueError:
+            parts = []
+        self._value = str(value)
+        self._color = QColor.fromRgbF(*parts) if len(parts) == 3 else QColor(Qt.white)
+        self.setStyleSheet(f"background: {self._color.name()}; border: 1px solid palette(mid); "
+                           "border-radius: 4px; min-height: 22px;")
+        self.setToolTip(self._color.name())
+
+    def value(self) -> str:
+        return self._value
+
+    def _pick(self):
+        c = QColorDialog.getColor(self._color, self, "Виберіть колір")
+        if c.isValid() and c != self._color:
+            self.set_value(" ".join(f"{x:.5f}" for x in (c.redF(), c.greenF(), c.blueF())))
+            self.changed.emit()
+
+
+class SliderField(QWidget):
+    changed = Signal()
+
+    def __init__(self, p: wprops.Prop, value, parent=None):
+        super().__init__(parent)
+        self.integer = p.decimals == 0
+        self.lo, self.step = p.minimum, p.step
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, max(1, min(100000, round((p.maximum - p.minimum) / p.step))))
+        self.spin = QDoubleSpinBox(minimum=p.minimum, maximum=p.maximum, decimals=p.decimals,
+                                   singleStep=p.step)
+        self.spin.setMinimumWidth(90)
+        self.slider.valueChanged.connect(self._from_slider)
+        self.spin.valueChanged.connect(self._from_spin)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.spin)
+        self.set_value(value)
+
+    def _from_slider(self, n):
+        self.spin.setValue(min(self.spin.maximum(), self.lo + n * self.step))
+
+    def _from_spin(self, v):
+        self.slider.blockSignals(True)
+        self.slider.setValue(round((v - self.lo) / self.step))
+        self.slider.blockSignals(False)
+        self.changed.emit()
+
+    def set_value(self, value):
+        try:
+            self.spin.setValue(float(value))
+        except (TypeError, ValueError):
+            pass
+
+    def value(self):
+        v = round(self.spin.value(), 4)
+        return int(v) if self.integer or v.is_integer() else v
+
+
+class PathField(QWidget):
+    changed = Signal()
+    FILTERS = {"image": "Зображення (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.svg *.avif)",
+               "video": "Відео (*.webm *.mp4 *.ogv *.m4v *.mkv)",
+               "audio": "Аудіо (*.mp3 *.ogg *.wav *.flac *.m4a *.opus)"}
+
+    def __init__(self, p: wprops.Prop, value, parent=None):
+        super().__init__(parent)
+        self.p = p
+        self.edit = QLineEdit(clearButtonEnabled=True, readOnly=False, placeholderText="не вибрано")
+        self.edit.textChanged.connect(lambda _: self.changed.emit())
+        btn = QPushButton(QIcon.fromTheme("document-open"), "")
+        btn.setToolTip("Вибрати теку" if p.type == "directory" else "Вибрати файл")
+        btn.clicked.connect(self._pick)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.edit, 1)
+        lay.addWidget(btn)
+        self.set_value(value)
+
+    def _pick(self):
+        start = self.edit.text() or str(Path.home())
+        if self.p.type == "directory":
+            fn = QFileDialog.getExistingDirectory(self, self.p.label, start)
+        else:
+            kind = "image" if self.p.type == "scenetexture" else self.p.file_type
+            filt = ";;".join(filter(None, (self.FILTERS.get(kind), "" if kind == "image" else "Усі файли (*)")))
+            fn, _ = QFileDialog.getOpenFileName(self, self.p.label, start, filt)
+        if fn:
+            self.edit.setText(fn)
+
+    def set_value(self, value):
+        self.edit.setText(str(value or ""))
+
+    def value(self) -> str:
+        return self.edit.text().strip()
+
+
+class WallpaperOptionsDialog(QDialog):
+    """Editor for the properties the wallpaper's author declared in project.json."""
+
+    def __init__(self, wp: be.Wallpaper, is_current, parent=None):
+        super().__init__(parent)
+        self.wp, self.is_current = wp, is_current
+        self.setWindowTitle(f"Параметри: {wp.title}")
+        self.resize(640, 680)
+        self.props = wprops.load_properties(wp)
+        self.conditions = wprops.Conditions()
+        self.fields: dict[str, tuple] = {}  # name -> (getter, setter)
+        self.rows: dict[str, int] = {}
+        saved = wprops.read_values(wp)
+
+        body = QWidget()
+        self.form = QFormLayout(body)
+        self.form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        for p in self.props:
+            self._add_row(p, saved.get(p.name, p.default))
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        scroll.setWidget(body)
+
+        self.note = QLabel(wordWrap=True)
+        self.note.setEnabled(False)
+        self.note.setText("Зміни з'являться на робочому столі після «Застосувати»; сцена при цьому "
+                          "перезавантажиться." if is_current() else
+                          "Ці шпалери зараз не на робочому столі. Параметри збережуться й "
+                          "подіють, коли ви їх увімкнете.")
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Apply | QDialogButtonBox.Cancel
+                              | QDialogButtonBox.RestoreDefaults)
+        bb.button(QDialogButtonBox.Ok).setText("Гаразд")
+        bb.button(QDialogButtonBox.Apply).setText("Застосувати")
+        bb.button(QDialogButtonBox.Cancel).setText("Скасувати")
+        bb.button(QDialogButtonBox.RestoreDefaults).setText("Типові")
+        bb.accepted.connect(lambda: self.save() and self.accept())
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.Apply).clicked.connect(self.save)
+        bb.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self.restore_defaults)
+        lay = QVBoxLayout(self)
+        lay.addWidget(scroll, 1)
+        lay.addWidget(self.note)
+        lay.addWidget(bb)
+
+        # conditions may depend on any field; coalesce bursts of changes
+        self._refresh = QTimer(self, singleShot=True, interval=0)
+        self._refresh.timeout.connect(self.refresh_visibility)
+        self.refresh_visibility()
+
+    def _add_row(self, p: wprops.Prop, value):
+        changed = lambda *_: self._refresh.start() if hasattr(self, "_refresh") else None  # noqa: E731
+        self.rows[p.name] = self.form.rowCount()
+        if p.type in ("group", "text"):
+            w = QLabel(p.label, wordWrap=True, textFormat=Qt.PlainText)
+            if p.type == "group":
+                f = w.font()
+                f.setBold(True)
+                w.setFont(f)
+                w.setContentsMargins(0, 10, 0, 2)
+            self.form.addRow(w)
+            return
+        label = QLabel(p.label, wordWrap=True, textFormat=Qt.PlainText)
+        label.setFixedWidth(230)  # wrapped labels need an explicit height in a form layout
+        label.setMinimumHeight(label.heightForWidth(230))
+        if p.type == "bool":
+            w = QCheckBox()
+            put = lambda v, w=w: w.setChecked(v is True or str(v).lower() in ("true", "1"))  # noqa: E731
+            get = w.isChecked
+            w.toggled.connect(changed)
+        elif p.type == "combo":
+            w = QComboBox()
+            for text, data in p.options:
+                w.addItem(text, data)
+
+            def put(v, w=w):
+                i = next((k for k in range(w.count()) if str(w.itemData(k)) == str(v)), -1)
+                w.setCurrentIndex(i)
+            get = w.currentData
+            w.currentIndexChanged.connect(changed)
+        elif p.type == "textinput":
+            w = QLineEdit()
+            put = lambda v, w=w: w.setText(str(v if v is not None else ""))  # noqa: E731
+            get = w.text
+            w.textChanged.connect(changed)
+        else:
+            w = {"slider": SliderField, "color": lambda _p, v: ColorButton(v)}.get(p.type, PathField)(p, value)
+            put, get = w.set_value, w.value
+            w.changed.connect(changed)
+        put(value)
+        self.form.addRow(label, w)
+        # what the editor shows for the default (it may be rounded to the slider's precision)
+        shown = get()
+        put(p.default)
+        baseline = get()
+        put(value)
+        self.fields[p.name] = (get, put, baseline, value, shown)
+
+    def values(self) -> dict:
+        """Only what differs from the author's defaults."""
+        out = {}
+        for name, (get, _put, baseline, original, shown) in self.fields.items():
+            v = get()
+            if wprops.same_value(v, baseline):
+                continue
+            # an untouched field keeps its exact stored value
+            out[name] = original if wprops.same_value(v, shown) else v
+        return out
+
+    def refresh_visibility(self):
+        vis = self.conditions.visible(self.props, {n: f[0]() for n, f in self.fields.items()})
+        for name, row in self.rows.items():
+            self.form.setRowVisible(row, vis.get(name, True))
+
+    def restore_defaults(self):
+        defaults = {p.name: p.default for p in self.props}
+        for name, f in self.fields.items():
+            f[1](defaults[name])
+
+    def save(self) -> bool:
+        new = self.values()
+        old = wprops.read_values(self.wp)
+        if new == old:
+            return True
+        try:
+            wprops.write_values(self.wp, new)
+        except OSError as e:
+            QMessageBox.critical(self, "Не вдалося зберегти параметри", str(e))
+            return False
+        if self.is_current():
+            ok, msg = wprops.notify_plugin()
+            if not ok:
+                QMessageBox.warning(self, "Параметри збережено",
+                                    "Параметри збережено, але Plasma не відповіла, тому вони подіють після "
+                                    f"наступного ввімкнення шпалер.\n\n{msg}")
+        return True
+
+
 # ====================================================================== main window
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -712,6 +966,7 @@ class MainWindow(QMainWindow):
 
         self.details = DetailsPanel()
         self.details.apply_requested.connect(self.apply)
+        self.details.options_requested.connect(self.open_options)
         scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
         scroll.setWidget(self.details)
 
@@ -926,6 +1181,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Wallpaper Engine вимкнено, встановлено зображення", 6000)
         else:
             QMessageBox.critical(self, "Помилка", msg)
+
+    def open_options(self, wp: be.Wallpaper):
+        WallpaperOptionsDialog(wp, lambda: self.model.current_id == wp.wid, self).exec()
 
     def open_download(self):
         DownloadDialog(self).exec()

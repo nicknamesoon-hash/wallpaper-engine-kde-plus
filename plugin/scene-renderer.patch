@@ -1,8 +1,76 @@
 diff --git a/qml_helper/SceneBackend.cpp b/qml_helper/SceneBackend.cpp
-index 4179e46..8128732 100644
+index 4179e46..7157fa3 100644
 --- a/qml_helper/SceneBackend.cpp
 +++ b/qml_helper/SceneBackend.cpp
-@@ -293,6 +293,12 @@ void SceneObject::setMuted(bool value) {
+@@ -1,3 +1,5 @@
++#include <mutex>
++#include <QCoreApplication>
+ #include "SceneBackend.hpp"
+ 
+ #include <QtGlobal>
+@@ -91,6 +93,11 @@ public:
+     }
+ 
+     ~TextureNode() override {
++        {
++            // the render thread may still be running and must not call into this node
++            std::lock_guard lock(m_guard->mutex);
++            m_guard->node = nullptr;
++        }
+         for (auto& item : texs_map) {
+             auto& exh = item.second;
+             // close(exh.fd);
+@@ -114,13 +121,16 @@ public:
+         info.uuid               = m_glex.uuid();
+         info.width              = w;
+         info.height             = h;
+-        info.redraw_callback    = [this]() {
+-            Q_EMIT this->redraw();
++        info.redraw_callback    = [guard = m_guard]() {
++            std::lock_guard lock(guard->mutex);
++            if (guard->node) Q_EMIT guard->node->redraw();
+         };
+ 
+-        auto cb = std::make_shared<wallpaper::FirstFrameCallback>([this]() {
+-            m_first_frame = true;
+-            Q_EMIT this->redraw();
++        auto cb = std::make_shared<wallpaper::FirstFrameCallback>([guard = m_guard]() {
++            std::lock_guard lock(guard->mutex);
++            if (! guard->node) return;
++            guard->node->m_first_frame = true;
++            Q_EMIT guard->node->redraw();
+         });
+         m_scene->setPropertyObject(wallpaper::PROPERTY_FIRST_FRAME_CALLBACK, cb);
+         // this send to looper, not in this thread
+@@ -173,6 +183,12 @@ public slots:
+     }
+ 
+ private:
++    struct Guard {
++        std::mutex   mutex;
++        TextureNode* node;
++    };
++    std::shared_ptr<Guard> m_guard { new Guard { {}, this } };
++
+     sp_scene_t m_scene;
+     bool       m_enable_valid;
+ 
+@@ -197,6 +213,14 @@ private:
+ SceneObject::SceneObject(QQuickItem* parent)
+     : QQuickItem(parent), m_scene(std::make_shared<wallpaper::SceneWallpaper>()) {
+     setFlag(ItemHasContents, true);
++    // runs when the application object goes away, before static data is destroyed
++    static const bool once = []() {
++        qAddPostRoutine([]() {
++            wallpaper::SceneWallpaper::WaitClosed(std::chrono::seconds(5));
++        });
++        return true;
++    }();
++    (void)once;
+     m_scene->init();
+     m_scene->setPropertyString(wallpaper::PROPERTY_CACHE_PATH, GetDefaultCachePath());
+ }
+@@ -293,6 +317,21 @@ void SceneObject::setMuted(bool value) {
      SET_PROPERTY(Bool, wallpaper::PROPERTY_MUTED, value);
  }
  
@@ -12,22 +80,32 @@ index 4179e46..8128732 100644
 +    SET_PROPERTY(Bool, wallpaper::PROPERTY_SCRIPTS, value);
 +}
 +
++void SceneObject::setUserConfigDir(const QUrl& dir) {
++    if (m_userConfigDir == dir) return;
++    m_userConfigDir = dir;
++    setScenePropertyQurl(wallpaper::PROPERTY_USER_CONFIG_DIR, dir);
++}
++void SceneObject::reloadUserProperties() {
++    SET_PROPERTY(Bool, wallpaper::PROPERTY_RELOAD_USER, true);
++}
++
  void SceneObject::play() { m_scene->play(); }
  void SceneObject::pause() { m_scene->pause(); }
  
 diff --git a/qml_helper/SceneBackend.hpp b/qml_helper/SceneBackend.hpp
-index 69b2d2b..a555994 100644
+index 69b2d2b..24fbcc4 100644
 --- a/qml_helper/SceneBackend.hpp
 +++ b/qml_helper/SceneBackend.hpp
-@@ -22,6 +22,7 @@ class SceneObject : public QQuickItem {
+@@ -22,6 +22,8 @@ class SceneObject : public QQuickItem {
      Q_PROPERTY(float speed READ speed WRITE setSpeed NOTIFY speedChanged)
      Q_PROPERTY(float volume READ volume WRITE setVolume NOTIFY volumeChanged)
      Q_PROPERTY(bool muted READ muted WRITE setMuted)
 +    Q_PROPERTY(bool scripts READ scripts WRITE setScripts)
++    Q_PROPERTY(QUrl userConfigDir READ userConfigDir WRITE setUserConfigDir)
  public:
      constexpr static std::string_view CACHE_DIR { "wescene-renderer" };
      static std::string                GetDefaultCachePath();
-@@ -44,12 +45,14 @@ public:
+@@ -44,12 +46,18 @@ public:
      float speed() const;
      float volume() const;
      bool  muted() const;
@@ -39,10 +117,21 @@ index 69b2d2b..a555994 100644
      void setVolume(float);
      void setMuted(bool);
 +    void setScripts(bool);
++    QUrl userConfigDir() const { return m_userConfigDir; }
++    void setUserConfigDir(const QUrl&);
++    // re-read the user's wallpaper properties; the scene reloads only if they changed
++    Q_INVOKABLE void reloadUserProperties();
  
      // debug
      bool vulkanValid() const;
-@@ -86,6 +89,7 @@ private:
+@@ -80,12 +88,14 @@ signals:
+ private:
+     QUrl m_source;
+     QUrl m_assets;
++    QUrl m_userConfigDir;
+ 
+     int   m_fps { 15 };
+     int   m_fillMode { FillMode::ASPECTCROP };
      float m_speed { 1.0f };
      float m_volume { 1.0f };
      bool  m_muted { false };
@@ -186,7 +275,7 @@ index 0000000..073a7ce
 +    return Bezier(y0, y1, y2, y3, s);
 +}
 diff --git a/src/Scene/SceneImageEffectLayer.cpp b/src/Scene/SceneImageEffectLayer.cpp
-index 31fbe49..e3d346a 100644
+index 31fbe49..ca71202 100644
 --- a/src/Scene/SceneImageEffectLayer.cpp
 +++ b/src/Scene/SceneImageEffectLayer.cpp
 @@ -2,6 +2,7 @@
@@ -197,6 +286,15 @@ index 31fbe49..e3d346a 100644
  #include "Core/StringHelper.hpp"
  
  using namespace wallpaper;
+@@ -64,7 +65,7 @@ void SceneImageEffectLayer::ResolveEffect(const SceneMesh& default_mesh,
+         auto& material      = *mesh.Material();
+         {
+             material.blenmode = m_final_blend;
+-            last_output->sceneNode->SetCamera(std::string());
++            last_output->sceneNode->SetCamera(m_fullscreen ? std::string(effect_cam) : std::string());
+             last_output->sceneNode->CopyTrans(*m_final_node);
+             mesh.ChangeMeshDataFrom(*m_final_mesh);
+         }
 diff --git a/src/Scene/SceneNode.cpp b/src/Scene/SceneNode.cpp
 index 11c6c6b..5e6cb47 100644
 --- a/src/Scene/SceneNode.cpp
@@ -352,6 +450,27 @@ index 0000000..7542f8c
 +    float Evaluate(usize channel, double seconds, float fallback) const;
 +};
 +} // namespace wallpaper
+diff --git a/src/Scene/include/Scene/SceneImageEffectLayer.h b/src/Scene/include/Scene/SceneImageEffectLayer.h
+index 0dae058..33b3aea 100644
+--- a/src/Scene/include/Scene/SceneImageEffectLayer.h
++++ b/src/Scene/include/Scene/SceneImageEffectLayer.h
+@@ -45,6 +45,8 @@ public:
+     SceneMesh&  FinalMesh() const { return *m_final_mesh; }
+     SceneNode&  FinalNode() const { return *m_final_node; }
+     void        SetFinalBlend(BlendMode m) { m_final_blend = m; }
++    // the layer covers the whole screen, whatever the scene camera shows
++    void SetFullscreen(bool v) { m_fullscreen = v; }
+ 
+     void ResolveEffect(const SceneMesh& defualt_mesh, std::string_view effect_cam);
+ 
+@@ -58,6 +60,7 @@ private:
+     std::unique_ptr<SceneMesh> m_final_mesh;
+     std::unique_ptr<SceneNode> m_final_node;
+     BlendMode                  m_final_blend;
++    bool m_fullscreen { false };
+ 
+     std::vector<std::shared_ptr<SceneImageEffect>> m_effects;
+ };
 diff --git a/src/Scene/include/Scene/SceneNode.h b/src/Scene/include/Scene/SceneNode.h
 index b0fad20..6083df5 100644
 --- a/src/Scene/include/Scene/SceneNode.h
@@ -415,7 +534,7 @@ index b0fad20..6083df5 100644
  };
  } // namespace wallpaper
 diff --git a/src/SceneWallpaper.cpp b/src/SceneWallpaper.cpp
-index e5bfbec..15e0b1f 100644
+index e5bfbec..8bfbb48 100644
 --- a/src/SceneWallpaper.cpp
 +++ b/src/SceneWallpaper.cpp
 @@ -7,6 +7,8 @@
@@ -427,25 +546,112 @@ index e5bfbec..15e0b1f 100644
  #include "Scene/Scene.h"
  #include "Particle/ParticleSystem.h"
  #include "Interface/IShaderValueUpdater.h"
-@@ -22,6 +24,9 @@
+@@ -22,6 +24,11 @@
  #include "VulkanRender/SceneToRenderGraph.hpp"
  #include "VulkanRender/VulkanRender.hpp"
  #include <atomic>
++#include <condition_variable>
++#include <mutex>
 +#include <filesystem>
 +#include <fstream>
 +#include <nlohmann/json.hpp>
  
  using namespace wallpaper;
  
-@@ -136,6 +141,7 @@ public:
-         : main_handler(m), m_render(std::make_unique<vulkan::VulkanRender>()) {}
+@@ -53,7 +60,26 @@ namespace wallpaper
+ {
+ class RenderHandler;
+ 
++// Counts the handlers that are still alive, see SceneWallpaper::WaitClosed
++struct LiveCount {
++    static inline std::mutex              mutex;
++    static inline std::condition_variable cond;
++    static inline int                     count { 0 };
++    LiveCount() {
++        std::lock_guard lock(mutex);
++        count++;
++    }
++    ~LiveCount() {
++        std::lock_guard lock(mutex);
++        count--;
++        cond.notify_all();
++    }
++    LiveCount(const LiveCount&)            = delete;
++    LiveCount& operator=(const LiveCount&) = delete;
++};
++
+ class MainHandler : public looper::Handler {
++    LiveCount m_live; // first member: goes away after everything else is destroyed
+ public:
+     enum class CMD
+     {
+@@ -90,9 +116,13 @@ public:
+     void sendCmdLoadScene();
+     void sendFirstFrameOk();
+     bool isGenGraphviz() const { return m_gen_graphviz; }
++    // the wallpaper is gone: a load that is still running should stop
++    void close() { m_closing->store(true); }
+ 
+ private:
+     void loadScene();
++    // user's property values for the current wallpaper (empty object if none)
++    nlohmann::json readUserValues() const;
+ 
+     MHANDLER_CMD(LOAD_SCENE);
+     MHANDLER_CMD(SET_PROPERTY);
+@@ -101,10 +131,15 @@ private:
+ 
+ private:
+     bool m_inited { false };
++    // shared: the render handler can outlive this object
++    std::shared_ptr<std::atomic<bool>> m_closing { std::make_shared<std::atomic<bool>>(false) };
+ 
+     std::string m_assets;
+     std::string m_source;
+     std::string m_cache_path;
++    std::string m_user_config_dir;
++    std::string m_applied_user_values; // values the loaded scene was built with
++    bool        m_scene_loaded { false };
+     bool        m_gen_graphviz { false };
+ 
+     WPSceneParser                        m_scene_parser;
+@@ -120,6 +155,9 @@ private:
+ using impl_MainHandler = MainHandler;
+ 
+ class RenderHandler : public looper::Handler {
++    LiveCount                          m_live;
++    std::shared_ptr<std::atomic<bool>> m_closing;
++
+ public:
+     enum class CMD
+     {
+@@ -132,10 +170,15 @@ public:
+         CMD_NO
+     };
+     MainHandler& main_handler;
+-    RenderHandler(MainHandler& m)
+-        : main_handler(m), m_render(std::make_unique<vulkan::VulkanRender>()) {}
++    RenderHandler(MainHandler& m, std::shared_ptr<std::atomic<bool>> closing)
++        : m_closing(std::move(closing)),
++          main_handler(m),
++          m_render(std::make_unique<vulkan::VulkanRender>()) {
++        m_render->SetCancelFlag(m_closing.get());
++    }
      virtual ~RenderHandler() {
          frame_timer.Stop();
 +        m_script.reset();
          m_render->destroy();
          LOG_INFO("render handler deleted");
      }
-@@ -181,6 +187,16 @@ private:
+@@ -173,6 +216,7 @@ private:
+         }
+     }
+     MHANDLER_CMD(DRAW) {
++        if (m_closing->load()) return;
+         frame_timer.FrameBegin();
+         if (m_rg) {
+             // LOG_INFO("frame info, fps: %.1f, frametime: %.1f", 1.0f, 1000.0f*m_scene->frameTime);
+@@ -181,6 +225,16 @@ private:
                  auto pos = m_mouse_pos.load();
                  m_scene->shaderValueUpdater->MouseInput(pos[0], pos[1]);
              }
@@ -462,7 +668,7 @@ index e5bfbec..15e0b1f 100644
              m_scene->paritileSys->Emitt();
  
              m_render->drawFrame(*m_scene);
-@@ -197,6 +213,84 @@ private:
+@@ -197,6 +251,84 @@ private:
          }
          frame_timer.FrameEnd();
      }
@@ -547,10 +753,11 @@ index e5bfbec..15e0b1f 100644
      MHANDLER_CMD(SET_FILLMODE) {
          int32_t value;
          if (msg->findInt32("value", &value)) {
-@@ -207,13 +301,20 @@ private:
+@@ -207,13 +339,21 @@ private:
          }
      }
      MHANDLER_CMD(SET_SCENE) {
++        if (m_closing->load()) return;
 +        m_script.reset(); // destroy on the render thread, before the old scene goes away
 +        m_pending_text.clear();
 +        m_text_updated.clear();
@@ -568,7 +775,7 @@ index e5bfbec..15e0b1f 100644
          }
      }
      MHANDLER_CMD(SET_SPEED) { msg->findFloat("value", &m_speed); }
-@@ -235,6 +336,10 @@ private:
+@@ -235,6 +375,10 @@ private:
      std::shared_ptr<Scene> m_scene { nullptr };
      float                  m_speed { 1.0f };
  
@@ -579,7 +786,23 @@ index e5bfbec..15e0b1f 100644
      std::unique_ptr<vulkan::VulkanRender> m_render;
      std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
  
-@@ -353,6 +458,13 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
+@@ -246,7 +390,15 @@ private:
+ 
+ SceneWallpaper::SceneWallpaper(): m_main_handler(std::make_shared<MainHandler>()) {}
+ 
++bool SceneWallpaper::WaitClosed(std::chrono::milliseconds timeout) {
++    std::unique_lock lock(LiveCount::mutex);
++    return LiveCount::cond.wait_for(lock, timeout, []() {
++        return LiveCount::count == 0;
++    });
++}
++
+ SceneWallpaper::~SceneWallpaper() {
++    m_main_handler->close();
+     /*
+     if(m_offscreen) {
+         // no wait
+@@ -353,6 +505,20 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
              std::shared_ptr<FirstFrameCallback> cb;
              msg->findObject("value", &cb);
              m_first_frame_callback = *cb;
@@ -590,10 +813,48 @@ index e5bfbec..15e0b1f 100644
 +                LOG_INFO("scenescript: experimental scripts %s", v ? "enabled" : "disabled");
 +                CALL_MHANDLER_CMD(LOAD_SCENE, msg);
 +            }
++        } else if (property == PROPERTY_USER_CONFIG_DIR || property == PROPERTY_RELOAD_USER) {
++            if (property == PROPERTY_USER_CONFIG_DIR) msg->findString("value", &m_user_config_dir);
++            // before the first load there is nothing to do: loadScene reads the values itself
++            if (m_scene_loaded && readUserValues().dump() != m_applied_user_values) {
++                LOG_INFO("user properties changed, reloading scene");
++                CALL_MHANDLER_CMD(LOAD_SCENE, msg);
++            }
          } else if (property == PROPERTY_SPEED) {
              float speed { 1.0f };
              if (msg->findFloat("value", &speed)) {
-@@ -445,11 +557,44 @@ void MainHandler::loadScene() {
+@@ -383,8 +549,30 @@ MHANDLER_CMD_IMPL(MainHandler, FIRST_FRAME) {
+     if (m_first_frame_callback) m_first_frame_callback();
+ }
+ 
++nlohmann::json MainHandler::readUserValues() const {
++    auto none = nlohmann::json::object();
++    if (m_user_config_dir.empty() || m_source.empty()) return none;
++    try {
++        std::string src = m_source;
++        if (src.rfind("file://", 0) == 0) src = src.substr(7);
++        const auto id = std::filesystem::path(src).parent_path().filename().native();
++        std::ifstream f(std::filesystem::path(m_user_config_dir) / (id + ".json"));
++        if (! f) return none;
++        auto j = nlohmann::json::parse(f, nullptr, false);
++        if (j.is_object() && j.contains("user_properties") && j.at("user_properties").is_object())
++            return j.at("user_properties");
++    } catch (const std::exception& e) {
++        LOG_ERROR("user properties: %s", e.what());
++    }
++    return none;
++}
++
+ void MainHandler::loadScene() {
++    if (m_closing->load()) return;
+     if (m_source.empty() || m_assets.empty()) return;
++    m_scene_loaded = true;
++    const auto user_values = readUserValues();
++    m_applied_user_values  = user_values.dump();
+ 
+     LOG_INFO("loading scene: %s", m_source.c_str());
+ 
+@@ -445,11 +633,54 @@ void MainHandler::loadScene() {
              LOG_ERROR("Not supported scene type");
              return;
          }
@@ -609,7 +870,17 @@ index e5bfbec..15e0b1f 100644
 +            if (f) {
 +                auto j = nlohmann::json::parse(f, nullptr, false);
 +                if (! j.is_discarded() && j.contains("general") && j.at("general").contains("properties"))
-+                    user_props = j.at("general").at("properties").dump();
++                {
++                    auto props = j.at("general").at("properties");
++                    int  n     = 0;
++                    for (auto it = user_values.begin(); it != user_values.end(); ++it) {
++                        if (! props.contains(it.key()) || ! props.at(it.key()).is_object()) continue;
++                        props[it.key()]["value"] = it.value();
++                        n++;
++                    }
++                    if (n > 0) LOG_INFO("%d properties changed by the user", n);
++                    user_props = props.dump();
++                }
 +            }
 +        } catch (const std::exception& e) {
 +            LOG_ERROR("project.json: %s", e.what());
@@ -639,24 +910,66 @@ index e5bfbec..15e0b1f 100644
          auto msg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_SCENE);
          msg->setObject("scene", scene);
          msg->post();
+@@ -466,7 +697,11 @@ void MainHandler::sendCmdLoadScene() {
+     msg->post();
+ }
+ void MainHandler::sendFirstFrameOk() {
+-    auto msg = CreateMsgWithCmd(shared_from_this(), MainHandler::CMD::CMD_FIRST_FRAME);
++    // called from the render thread: the wallpaper may be closing right now, and
++    // shared_from_this() would throw there
++    auto self = weak_from_this().lock();
++    if (! self) return;
++    auto msg = CreateMsgWithCmd(self, MainHandler::CMD::CMD_FIRST_FRAME);
+     msg->post();
+ }
+ 
+@@ -498,4 +733,6 @@ MainHandler::MainHandler()
+     : m_sound_manager(std::make_unique<audio::SoundManager>()),
+       m_main_loop(std::make_shared<looper::Looper>()),
+       m_render_loop(std::make_shared<looper::Looper>()),
+-      m_render_handler(std::make_shared<RenderHandler>(*this)) {}
++      m_render_handler(std::make_shared<RenderHandler>(*this, m_closing)) {
++    m_scene_parser.SetCancelFlag(m_closing.get());
++}
 diff --git a/src/SceneWallpaper.hpp b/src/SceneWallpaper.hpp
-index 58f8df7..3e8d31a 100644
+index 58f8df7..55cb103 100644
 --- a/src/SceneWallpaper.hpp
 +++ b/src/SceneWallpaper.hpp
-@@ -20,6 +20,7 @@ constexpr std::string_view PROPERTY_VOLUME               = "volume";
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <chrono>
+ #include <memory>
+ #include <string_view>
+ #include <functional>
+@@ -20,6 +21,11 @@ constexpr std::string_view PROPERTY_VOLUME               = "volume";
  constexpr std::string_view PROPERTY_MUTED                = "muted";
  constexpr std::string_view PROPERTY_CACHE_PATH           = "cache_path";
  constexpr std::string_view PROPERTY_FIRST_FRAME_CALLBACK = "first_frame_callback";
 +constexpr std::string_view PROPERTY_SCRIPTS              = "scripts";
++// folder with <wallpaper folder name>.json files holding {"user_properties": {name: value}}
++constexpr std::string_view PROPERTY_USER_CONFIG_DIR = "user_config_dir";
++// re-read the user's property values, reload the scene if they changed
++constexpr std::string_view PROPERTY_RELOAD_USER = "reload_user_properties";
  
  #include "Core/NoCopyMove.hpp"
  class MainHandler;
+@@ -46,6 +52,10 @@ public:
+ 
+     ExSwapchain* exSwapchain() const;
+ 
++    // Closed scenes finish on their own threads. Call before the process exits:
++    // waits (up to the timeout) until those threads no longer use static data.
++    static bool WaitClosed(std::chrono::milliseconds timeout);
++
+ private:
+     bool m_inited { false };
+ 
 diff --git a/src/Script/ScenePrelude.js b/src/Script/ScenePrelude.js
 new file mode 100644
-index 0000000..93c53c7
+index 0000000..7974c2b
 --- /dev/null
 +++ b/src/Script/ScenePrelude.js
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,534 @@
 +// Experimental SceneScript compatibility prelude.
 +// Evaluated once per scene; returns the runtime object used from C++.
 +(function () {
@@ -1086,6 +1399,7 @@ index 0000000..93c53c7
 +                    if (p && p.type === 'color' && typeof v === 'string') v = new Vec3(v);
 +                    engine.userProperties[k] = v;
 +                });
++                if (engine.userProperties.schemecolor instanceof Vec3) engine.colorScheme = engine.userProperties.schemecolor;
 +            } catch (e) { log('warn', ['user properties: ' + e]); }
 +            engine.canvasSize = new Vec2(orthoW, orthoH);
 +            engine.screenResolution = new Vec2(orthoW, orthoH);
@@ -1137,8 +1451,8 @@ index 0000000..93c53c7
 +                if (s.inited || s.dead) return;
 +                s.inited = true;
 +                setProp(s.layer, s.prop, call(s, 'init', getProp(s.layer, s.prop)));
-+                if (s.exp && s.exp.scriptProperties && typeof s.exp.applyUserProperties === 'function')
-+                    call(s, 'applyUserProperties', s.exp.scriptProperties);
++                if (s.exp && typeof s.exp.applyUserProperties === 'function')
++                    call(s, 'applyUserProperties', Object.assign({}, engine.userProperties));
 +            });
 +
 +            // cursor enter / leave / move per layer
@@ -1532,10 +1846,10 @@ index 0000000..906419a
 +} // namespace wallpaper
 diff --git a/src/Text/TextLayers.cpp b/src/Text/TextLayers.cpp
 new file mode 100644
-index 0000000..f43b826
+index 0000000..eccb232
 --- /dev/null
 +++ b/src/Text/TextLayers.cpp
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,341 @@
 +#include "TextLayers.hpp"
 +
 +#include "Fs/Fs.h"
@@ -1548,6 +1862,7 @@ index 0000000..f43b826
 +#include <QFontMetricsF>
 +#include <QGuiApplication>
 +#include <QImage>
++#include <QImageReader>
 +#include <QPainter>
 +#include <QString>
 +#include <QStringList>
@@ -1556,9 +1871,12 @@ index 0000000..f43b826
 +#include <algorithm>
 +#include <cmath>
 +#include <cstring>
++#include "Utils/String.h"
 +#include <map>
 +#include <mutex>
 +#include <sstream>
++
++#include "wpscene/WPMaterial.h"
 +
 +using namespace wallpaper;
 +
@@ -1599,7 +1917,7 @@ index 0000000..f43b826
 +    if (v->is_number()) return v->get<float>();
 +    if (v->is_string()) {
 +        try {
-+            return std::stof(v->get<std::string>());
++            return (float)utils::ParseDouble(v->get<std::string>());
 +        } catch (...) {
 +        }
 +    }
@@ -1837,12 +2155,48 @@ index 0000000..f43b826
 +    }
 +    return specs;
 +}
++
++int wallpaper::InjectUserTextures(const nlohmann::json& props, fs::VFS& vfs) {
++    if (! props.is_object()) return 0;
++    auto memfs = std::make_unique<MemFs>();
++    int  made  = 0;
++    for (auto it = props.begin(); it != props.end(); ++it) {
++        const auto& p = it.value();
++        if (! p.is_object() || ! p.contains("type") || p.at("type") != "scenetexture") continue;
++        if (! p.contains("value") || ! p.at("value").is_string()) continue;
++        const auto file = p.at("value").get<std::string>();
++        if (file.empty()) continue;
++        QImageReader reader(QString::fromStdString(file));
++        reader.setAutoTransform(true);
++        QImage img = reader.read();
++        if (img.isNull()) {
++            LOG_ERROR("user texture '%s': can't read image", it.key().c_str());
++            continue;
++        }
++        constexpr int kMax = 4096;
++        if (img.width() > kMax || img.height() > kMax)
++            img = img.scaled(kMax, kMax, Qt::KeepAspectRatio, Qt::SmoothTransformation);
++        img = img.convertToFormat(QImage::Format_RGBA8888);
++        std::vector<uint8_t> px;
++        px.reserve((size_t)img.width() * (size_t)img.height() * 4);
++        for (int y = 0; y < img.height(); y++)
++            px.insert(px.end(), img.constScanLine(y), img.constScanLine(y) + (size_t)img.width() * 4);
++        memfs->Add("/materials/" + wpscene::UserTextureName(it.key()) + ".tex",
++                   MakeTex(img.width(), img.height(), px));
++        made++;
++    }
++    if (made > 0) {
++        vfs.Mount("/assets", std::move(memfs), "wekde-usertex");
++        LOG_INFO("user textures: %d images loaded", made);
++    }
++    return made;
++}
 diff --git a/src/Text/TextLayers.hpp b/src/Text/TextLayers.hpp
 new file mode 100644
-index 0000000..9930fab
+index 0000000..10c9355
 --- /dev/null
 +++ b/src/Text/TextLayers.hpp
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,50 @@
 +#pragma once
 +// Text layer support: Wallpaper Engine "text" objects are turned into ordinary image
 +// objects whose model, material and texture are generated in memory. The text is
@@ -1888,7 +2242,51 @@ index 0000000..9930fab
 +// files mounted at /assets in `vfs`. Returns the specs by object id.
 +std::unordered_map<int32_t, TextLayerSpec> InjectTextLayers(nlohmann::json& objects, fs::VFS& vfs);
 +
++// Decode the images the user picked for "scenetexture" properties (project.json
++// properties with the user's values merged in) and mount them as textures in `vfs`.
++int InjectUserTextures(const nlohmann::json& props, fs::VFS& vfs);
++
 +} // namespace wallpaper
+diff --git a/src/Utils/include/Utils/String.h b/src/Utils/include/Utils/String.h
+index 8890fc0..458c68f 100644
+--- a/src/Utils/include/Utils/String.h
++++ b/src/Utils/include/Utils/String.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <algorithm>
++#include <charconv>
+ #include <vector>
+ #include <cstdint>
+ #include <string>
+@@ -14,6 +15,19 @@
+ namespace utils
+ {
+ 
++// std::stof/std::stod follow LC_NUMERIC: with a decimal comma locale they read "0.5" as 0
++inline double ParseDouble(std::string_view s) {
++    const auto first = s.find_first_not_of(" \t\r\n");
++    if (first == std::string_view::npos) throw std::invalid_argument("ParseDouble");
++    s.remove_prefix(first);
++    if (s.front() == '+') s.remove_prefix(1);
++    double     num { 0.0 };
++    const auto res = std::from_chars(s.data(), s.data() + s.size(), num);
++    if (res.ec == std::errc::invalid_argument) throw std::invalid_argument("ParseDouble");
++    if (res.ec == std::errc::result_out_of_range) throw std::out_of_range("ParseDouble");
++    return num;
++}
++
+ template<typename TNum>
+ void _StrToNum(std::string_view, TNum&) {}
+ template<>
+@@ -26,7 +40,7 @@ inline void _StrToNum<uint32_t>(std::string_view s, uint32_t& num) {
+ }
+ template<>
+ inline void _StrToNum<float>(std::string_view s, float& num) {
+-    num = std::stof(std::string(s));
++    num = (float)ParseDouble(s);
+ }
+ 
+ template<typename TNum>
 diff --git a/src/Vulkan/Shader.cpp b/src/Vulkan/Shader.cpp
 index e91ed11..ff91409 100644
 --- a/src/Vulkan/Shader.cpp
@@ -2602,10 +3000,23 @@ index bf00b41..2d42631 100644
  
  } // namespace vulkan
 diff --git a/src/VulkanRender/VulkanRender.cpp b/src/VulkanRender/VulkanRender.cpp
-index 9fb7776..e4ba9aa 100644
+index 9fb7776..9c1dd4f 100644
 --- a/src/VulkanRender/VulkanRender.cpp
 +++ b/src/VulkanRender/VulkanRender.cpp
-@@ -101,6 +101,11 @@ bool VulkanRender::inited() const { return pImpl->m_inited; }
+@@ -86,6 +86,7 @@ struct VulkanRender::Impl {
+     bool m_with_surface { false };
+     bool m_inited { false };
+     bool m_pass_loaded { false };
++    const std::atomic<bool>* m_cancel { nullptr };
+ 
+     std::unique_ptr<VulkanExSwapchain> m_ex_swapchain;
+     RenderingResources                 m_rendering_resources;
+@@ -97,10 +98,16 @@ VulkanRender::VulkanRender(): pImpl(std::make_unique<Impl>()) {}
+ VulkanRender::~VulkanRender() {};
+ 
+ bool VulkanRender::inited() const { return pImpl->m_inited; }
++void VulkanRender::SetCancelFlag(const std::atomic<bool>* flag) { pImpl->m_cancel = flag; }
+ 
  bool VulkanRender::init(RenderInitInfo info) { return pImpl->init(info); }
  void VulkanRender::destroy() { pImpl->destroy(); }
  void VulkanRender::drawFrame(Scene& scene) { pImpl->drawFrame(scene); };
@@ -2617,7 +3028,18 @@ index 9fb7776..e4ba9aa 100644
  void VulkanRender::clearLastRenderGraph() { pImpl->clearLastRenderGraph(); };
  void VulkanRender::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
      pImpl->compileRenderGraph(scene, rg);
-@@ -479,6 +484,13 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
+@@ -180,6 +187,10 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
+                                            (info.offscreen_tiling == TexTiling::OPTIMAL
+                                                 ? VK_IMAGE_TILING_OPTIMAL
+                                                 : VK_IMAGE_TILING_LINEAR));
++        if (! m_ex_swapchain) {
++            LOG_ERROR("creating the shared images failed (out of video memory?)");
++            return false;
++        }
+         m_with_surface = false;
+     }
+ 
+@@ -479,6 +490,13 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
      gCam.Update();
      gPerCam.Update();
      scene.UpdateLinkedCamera("global");
@@ -2631,19 +3053,34 @@ index 9fb7776..e4ba9aa 100644
  }
  
  void VulkanRender::Impl::clearLastRenderGraph() {
+@@ -528,11 +546,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
+ 
+     glslang::InitializeProcess();
+     for (auto* p : m_passes) {
++        if (m_cancel && m_cancel->load()) break;
+         if (! p->prepared()) {
+             p->prepare(scene, *m_device, m_rendering_resources);
+         }
+     }
+     glslang::FinalizeProcess();
++    if (m_cancel && m_cancel->load()) return;
+ 
+     VVK_CHECK_VOID_RE(m_upload_cmd.Begin(VkCommandBufferBeginInfo {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 diff --git a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp b/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
-index 031fb74..35c9be7 100644
+index 031fb74..3e83ec0 100644
 --- a/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
 +++ b/src/VulkanRender/include/VulkanRender/VulkanRender.hpp
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,8 @@
  #pragma once
 +#include <vector>
 +#include <string_view>
 +#include <cstdint>
++#include <atomic>
  
  #include "RenderGraph/RenderGraph.hpp"
  #include "SceneWallpaperSurface.hpp"
-@@ -26,6 +29,8 @@ public:
+@@ -26,12 +30,16 @@ public:
      void destroy();
  
      void drawFrame(Scene&);
@@ -2652,6 +3089,14 @@ index 031fb74..35c9be7 100644
  
      void clearLastRenderGraph();
      void compileRenderGraph(Scene&, rg::RenderGraph&);
+     void UpdateCameraFillMode(Scene&, wallpaper::FillMode);
+ 
+     ExSwapchain* exSwapchain() const;
++    // when the flag becomes true, compileRenderGraph stops early and nothing is drawn
++    void SetCancelFlag(const std::atomic<bool>*);
+     bool inited() const;
+ 
+ private:
 diff --git a/src/WPMdlParser.cpp b/src/WPMdlParser.cpp
 index 122c033..f815a8d 100644
 --- a/src/WPMdlParser.cpp
@@ -2907,7 +3352,7 @@ index 122c033..f815a8d 100644
               mdl.mdlv,
               mdl.mdls,
 diff --git a/src/WPSceneParser.cpp b/src/WPSceneParser.cpp
-index d4aae81..6ca5ea5 100644
+index d4aae81..085303c 100644
 --- a/src/WPSceneParser.cpp
 +++ b/src/WPSceneParser.cpp
 @@ -10,6 +10,7 @@
@@ -2944,7 +3389,28 @@ index d4aae81..6ca5ea5 100644
  };
  
  using WPObjectVar = std::variant<wpscene::WPImageObject, wpscene::WPParticleObject,
-@@ -594,6 +607,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -447,7 +460,7 @@ void LoadConstvalue(SceneMaterial& material, const wpscene::WPMaterial& wpmat,
+             glname = info.alias.at(name);
+         } else {
+             for (const auto& el : info.alias) {
+-                if (el.second.substr(2) == name) {
++                if ((el.second.size() > 2 && el.second.substr(2) == name)) {
+                     glname = el.second;
+                     break;
+                 }
+@@ -569,7 +582,10 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+     bool hasPuppet = ! wpimgobj.puppet.empty();
+     (void)hasPuppet;
+ 
+-    bool isCompose = (wpimgobj.image == "models/util/composelayer.json");
++    // both sample the frame buffer at the layer's position on the screen
++    // (a project layer is a compose layer sized to the whole scene)
++    bool isCompose = (wpimgobj.image == "models/util/composelayer.json" ||
++                      wpimgobj.image == "models/util/projectlayer.json");
+     // skip no effect compose layer
+     // it's not the correct behaviour, but do it for now
+     if (! hasEffect && isCompose) return;
+@@ -594,6 +610,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
      LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
      spImgNode->ID() = wpimgobj.id;
  
@@ -2960,7 +3426,24 @@ index d4aae81..6ca5ea5 100644
      SceneMaterial     material;
      WPShaderValueData svData;
  
-@@ -738,6 +760,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -639,7 +664,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+             glname = shaderInfo.alias.at(name);
+         } else {
+             for (const auto& el : shaderInfo.alias) {
+-                if (el.second.substr(2) == name) {
++                if ((el.second.size() > 2 && el.second.substr(2) == name)) {
+                     glname = el.second;
+                     break;
+                 }
+@@ -731,6 +756,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+             spImgNode.get(), wpimgobj.size[0], wpimgobj.size[1], effect_ppong_a, effect_ppong_b);
+         {
+             imgEffectLayer->SetFinalBlend(imgBlendMode);
++            imgEffectLayer->SetFullscreen(wpimgobj.fullscreen);
+             imgEffectLayer->FinalMesh().ChangeMeshDataFrom(effct_final_mesh);
+             imgEffectLayer->FinalNode().CopyTrans(*spImgNode);
+             if (isCompose) {
+@@ -738,6 +764,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                  spImgNode->CopyTrans(SceneNode());
              }
              scene.cameras.at(nodeAddr)->AttatchImgEffect(imgEffectLayer);
@@ -2970,7 +3453,22 @@ index d4aae81..6ca5ea5 100644
          }
          // set renderTarget for ping-pong operate
          {
-@@ -876,6 +901,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -837,6 +866,14 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+                         }
+                     }
+                 }
++                // "_rt_imageLayerComposite_<own id>_a|b" is this layer's own effect buffer;
++                // linking the layer to itself would drop it from the render graph
++                const std::string ownComposite =
++                    std::string(WE_IMAGE_LAYER_COMPOSITE_PREFIX) + std::to_string(wpimgobj.id);
++                for (auto& t : wpmat.textures) {
++                    if (t == ownComposite || t == ownComposite + "_a" || t == ownComposite + "_b")
++                        t = inRT;
++                }
+                 if (wpmat.textures.size() == 0) wpmat.textures.resize(1);
+                 if (wpmat.textures.at(0).empty()) {
+                     wpmat.textures[0] = inRT;
+@@ -876,6 +913,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                  spEffNode->AddMesh(spMesh);
  
                  context.shader_updater->SetNodeData(spEffNode.get(), svData);
@@ -2978,7 +3476,7 @@ index d4aae81..6ca5ea5 100644
                  imgEffect->nodes.push_back({ matOutRT, spEffNode });
              }
  
-@@ -886,6 +912,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -886,6 +924,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
              }
          }
      }
@@ -2986,7 +3484,7 @@ index d4aae81..6ca5ea5 100644
      context.scene->sceneGraph->AppendChild(spImgNode);
  }
  
-@@ -938,6 +965,10 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+@@ -938,6 +977,10 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
      auto& particle_obj = *p_particle_obj;
      auto& vfs          = *context.vfs;
  
@@ -2997,7 +3495,7 @@ index d4aae81..6ca5ea5 100644
      auto wppartRenderer = particle_obj.renderers.at(0);
      bool render_rope    = sstart_with(wppartRenderer.name, "rope");
      bool hastrail       = send_with(wppartRenderer.name, "trail");
-@@ -1067,8 +1098,13 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+@@ -1067,8 +1110,13 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
  
      if (is_child)
          child_ptr.node_parent->AppendChild(spNode);
@@ -3012,7 +3510,7 @@ index d4aae81..6ca5ea5 100644
  }
  
  void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
-@@ -1088,19 +1124,169 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
+@@ -1088,19 +1136,194 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
  template<typename T>
  void AddWPObject(std::vector<WPObjectVar>& objs, const nlohmann::json& json_obj, fs::VFS& vfs) {
      T wpobj;
@@ -3038,7 +3536,7 @@ index d4aae81..6ca5ea5 100644
 +    };
 +    if (pv.is_number() && (cond.is_number() || cond.is_string())) {
 +        try {
-+            double c = cond.is_number() ? cond.get<double>() : std::stod(cond.get<std::string>());
++            double c = cond.is_number() ? cond.get<double>() : utils::ParseDouble(cond.get<std::string>());
 +            return std::abs(pv.get<double>() - c) < 1e-6;
 +        } catch (...) {
 +        }
@@ -3048,8 +3546,32 @@ index d4aae81..6ca5ea5 100644
 +    return as_str(pv) == as_str(cond);
 +}
 +
++// "0.4" applied to "1 1 1" gives "0.4 0.4 0.4": a slider bound to a vector drives every axis
++std::string BroadcastScalar(const std::string& target, double v) {
++    std::istringstream  ss(target);
++    std::vector<double> parts;
++    double              d;
++    while (ss >> d) parts.push_back(d);
++    std::ostringstream out;
++    if (parts.size() < 2) {
++        out << v;
++        return out.str();
++    }
++    if (std::abs(parts[0] - v) < 1e-6) return target; // unchanged: keep per-axis values
++    for (std::size_t i = 0; i < parts.size(); i++) out << (i ? " " : "") << v;
++    return out.str();
++}
++
 +void ConvertLike(nlohmann::json& target, const nlohmann::json& pv) {
-+    if (target.is_boolean()) {
++    if (target.is_object()) {
++        // nested binding: {"user": a, "value": {"user": b, "value": v}}
++        if (target.contains("value")) {
++            ConvertLike(target["value"], pv);
++            target.erase("user");
++        }
++    } else if (target.is_null()) {
++        target = pv;
++    } else if (target.is_boolean()) {
 +        if (pv.is_boolean()) target = pv.get<bool>();
 +        else if (pv.is_number()) target = pv.get<double>() != 0.0;
 +        else if (pv.is_string()) target = pv.get<std::string>() == "true" || pv.get<std::string>() == "1";
@@ -3058,13 +3580,13 @@ index d4aae81..6ca5ea5 100644
 +        else if (pv.is_boolean()) target = pv.get<bool>() ? 1.0 : 0.0;
 +        else if (pv.is_string()) {
 +            try {
-+                target = std::stod(pv.get<std::string>());
++                target = utils::ParseDouble(pv.get<std::string>());
 +            } catch (...) {
 +            }
 +        }
 +    } else if (target.is_string()) {
 +        if (pv.is_string()) target = pv.get<std::string>();
-+        else if (pv.is_number()) target = pv.dump();
++        else if (pv.is_number()) target = BroadcastScalar(target.get<std::string>(), pv.get<double>());
 +    }
 +}
 +
@@ -3177,6 +3699,7 @@ index d4aae81..6ca5ea5 100644
 +    if (! m_user_props.empty() && ! std::getenv("WE_NO_USERPROPS")) {
 +        auto props = nlohmann::json::parse(m_user_props, nullptr, false);
 +        if (! props.is_discarded() && props.is_object()) {
++            if (InjectUserTextures(props, vfs) > 0) wpscene::ApplyUserTextures(json, vfs);
 +            int n = ResolveUserProperties(json, props);
 +            if (n > 0) LOG_INFO("applied %d user property values", n);
 +        }
@@ -3184,7 +3707,7 @@ index d4aae81..6ca5ea5 100644
      wpscene::WPScene sc;
      sc.FromJson(json);
      //	LOG_INFO(nlohmann::json(sc).dump(4));
-@@ -1109,6 +1295,45 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+@@ -1109,6 +1332,45 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
  
      std::vector<WPObjectVar> wp_objs;
  
@@ -3230,15 +3753,19 @@ index d4aae81..6ca5ea5 100644
      for (auto& obj : json.at("objects")) {
          if (obj.contains("image") && ! obj.at("image").is_null()) {
              AddWPObject<wpscene::WPImageObject>(wp_objs, obj, vfs);
-@@ -1158,6 +1383,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+@@ -1158,6 +1420,11 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
      WPShaderParser::InitGlslang();
  
      for (WPObjectVar& obj : wp_objs) {
++        if (m_cancel && m_cancel->load()) {
++            LOG_INFO("scene closed while loading");
++            return nullptr;
++        }
 +        try {
          std::visit(visitor::overload {
                         [&context](wpscene::WPImageObject& obj) {                           
                              ParseImageObj(context, obj);
-@@ -1173,8 +1399,169 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+@@ -1173,8 +1440,169 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
                         },
                     },
                     obj);
@@ -3409,21 +3936,32 @@ index d4aae81..6ca5ea5 100644
      return context.scene;
  }
 diff --git a/src/WPSceneParser.hpp b/src/WPSceneParser.hpp
-index d5075fd..df8a549 100644
+index d5075fd..1a82c16 100644
 --- a/src/WPSceneParser.hpp
 +++ b/src/WPSceneParser.hpp
-@@ -10,5 +10,13 @@ public:
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "Interface/ISceneParser.h"
++#include <atomic>
+ #include <random>
+ 
+ namespace wallpaper
+@@ -10,5 +11,17 @@ public:
      WPSceneParser()  = default;
      ~WPSceneParser() = default;
      std::shared_ptr<Scene> Parse(std::string_view scene_id, const std::string&, fs::VFS&, audio::SoundManager&) override;
 +
 +    void SetScriptsEnabled(bool v) { m_scripts_enabled = v; }
 +    void SetUserProperties(std::string json) { m_user_props = std::move(json); }
++    // when the flag becomes true, Parse stops at the next object and returns nullptr
++    void SetCancelFlag(const std::atomic<bool>* flag) { m_cancel = flag; }
 +    bool ScriptsEnabled() const { return m_scripts_enabled; }
 +
 +private:
 +    bool        m_scripts_enabled { false };
 +    std::string m_user_props;
++
++    const std::atomic<bool>* m_cancel { nullptr };
  };
  } // namespace wallpaper
 diff --git a/src/WPShaderParser.cpp b/src/WPShaderParser.cpp
@@ -3646,8 +4184,117 @@ index ec396e4..1d26b04 100644
                  mipmap.data = ImageDataPtr(new uint8_t[(usize)src_size], [](uint8_t* data) {
                      delete[] data;
                  });
+diff --git a/src/wpscene/WPImageObject.cpp b/src/wpscene/WPImageObject.cpp
+index 75580f8..ab39aed 100644
+--- a/src/wpscene/WPImageObject.cpp
++++ b/src/wpscene/WPImageObject.cpp
+@@ -108,6 +108,7 @@ bool WPImageEffect::FromFileJson(const nlohmann::json& json, fs::VFS& vfs) {
+             if(!PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + matPath), jMat))
+                 return false;
+             WPMaterial material;
++            ApplyUserTextures(jMat, vfs);
+             material.FromJson(jMat);
+             materials.push_back(std::move(material));
+             WPMaterialPass pass;
+@@ -177,6 +178,7 @@ bool WPImageObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
+             LOG_ERROR("Can't load material json: %s", matPath.c_str());
+             return false;
+         }
++        ApplyUserTextures(jMat, vfs);
+         material.FromJson(jMat);
+     } else {
+         LOG_INFO("image object no material");
+diff --git a/src/wpscene/WPMaterial.cpp b/src/wpscene/WPMaterial.cpp
+index 5fd9367..c13b0a3 100644
+--- a/src/wpscene/WPMaterial.cpp
++++ b/src/wpscene/WPMaterial.cpp
+@@ -1,7 +1,43 @@
+ #include "WPMaterial.h"
+ 
++#include "Fs/VFS.h"
++#include <cstdio>
++#include <functional>
++
+ using namespace wallpaper::wpscene;
+ 
++std::string wallpaper::wpscene::UserTextureName(std::string_view property) {
++    // property names may hold any character, texture names are file paths
++    char buf[40];
++    std::snprintf(buf, sizeof(buf), "__wekde_user_%016zx", std::hash<std::string_view> {}(property));
++    return buf;
++}
++
++void wallpaper::wpscene::ApplyUserTextures(nlohmann::json& node, fs::VFS& vfs) {
++    if (node.is_object()) {
++        if (node.contains("usertextures") && node.at("usertextures").is_array()) {
++            const auto names = node.at("usertextures");
++            for (std::size_t i = 0; i < names.size(); i++) {
++                std::string prop;
++                if (names[i].is_string())
++                    prop = names[i].get<std::string>();
++                else if (names[i].is_object() && names[i].contains("name") && names[i].at("name").is_string())
++                    prop = names[i].at("name").get<std::string>();
++                if (prop.empty()) continue;
++                const auto tex = UserTextureName(prop);
++                if (! vfs.Contains("/assets/materials/" + tex + ".tex")) continue;
++                auto& texs = node["textures"];
++                if (! texs.is_array()) texs = nlohmann::json::array();
++                while (texs.size() <= i) texs.push_back(nullptr);
++                texs[i] = tex;
++            }
++        }
++        for (auto& el : node.items()) ApplyUserTextures(el.value(), vfs);
++    } else if (node.is_array()) {
++        for (auto& el : node) ApplyUserTextures(el, vfs);
++    }
++}
++
+ bool WPMaterialPassBindItem::FromJson(const nlohmann::json& json) {
+     GET_JSON_NAME_VALUE(json, "name", name);
+     GET_JSON_NAME_VALUE(json, "index", index);
+diff --git a/src/wpscene/WPMaterial.h b/src/wpscene/WPMaterial.h
+index de8354f..dfe521a 100644
+--- a/src/wpscene/WPMaterial.h
++++ b/src/wpscene/WPMaterial.h
+@@ -2,14 +2,24 @@
+ #include "WPJson.hpp"
+ #include <nlohmann/json.hpp>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ #include <cstdint>
+ 
+ namespace wallpaper
+ {
++namespace fs
++{
++class VFS;
++}
+ namespace wpscene
+ {
+ 
++// Texture name generated for the image a user picked for a "scenetexture" property.
++std::string UserTextureName(std::string_view property);
++// Replace textures bound through "usertextures" by the user's images (if mounted).
++void ApplyUserTextures(nlohmann::json& node, fs::VFS& vfs);
++
+ class WPMaterialPassBindItem {
+ public:
+     bool        FromJson(const nlohmann::json&);
+diff --git a/src/wpscene/WPParticleObject.cpp b/src/wpscene/WPParticleObject.cpp
+index 74808a2..975b1cc 100644
+--- a/src/wpscene/WPParticleObject.cpp
++++ b/src/wpscene/WPParticleObject.cpp
+@@ -159,6 +159,7 @@ bool Particle::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
+         GET_JSON_NAME_VALUE(json, "material", matPath);
+         nlohmann::json jMat;
+         if (! PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + matPath), jMat)) return false;
++        ApplyUserTextures(jMat, vfs);
+         material.FromJson(jMat);
+     } else {
+         LOG_ERROR("particle object no material");
 diff --git a/standalone_view/qmlviewer.cpp b/standalone_view/qmlviewer.cpp
-index efb9b55..f04cbbf 100644
+index efb9b55..0eaa001 100644
 --- a/standalone_view/qmlviewer.cpp
 +++ b/standalone_view/qmlviewer.cpp
 @@ -1,3 +1,4 @@
@@ -3655,19 +4302,53 @@ index efb9b55..f04cbbf 100644
  #include "SceneBackend.hpp"
  #include <QtGlobal>
  #include <QGuiApplication>
-@@ -30,12 +31,32 @@ int main(int argc, char** argv) {
-     scenebackend::SceneObject* sv  = obj->findChild<scenebackend::SceneObject*>();
-     if (program.get<bool>(OPT_VALID_LAYER)) sv->enableVulkanValid();
-     if (program.get<bool>(OPT_GRAPHVIZ)) sv->enableGenGraphviz();
-+    sv->setProperty("scripts", qEnvironmentVariableIsSet("WE_SCRIPTS"));
-     sv->setProperty("assets", QUrl::fromLocalFile(program.get<std::string>(ARG_ASSETS).c_str()));
-     sv->setProperty("source", QUrl::fromLocalFile(program.get<std::string>(ARG_SCENE).c_str()));
-     sv->setProperty("fps", program.get<int32_t>(OPT_FPS));
-+    if (qEnvironmentVariableIsSet("WE_FILL")) sv->setProperty("fillMode", qEnvironmentVariableIntValue("WE_FILL"));
-     sv->setAcceptMouse(true);
-     sv->setAcceptHover(true);
+@@ -26,16 +27,57 @@ int main(int argc, char** argv) {
+ 		view.setSource(QUrl("qrc:///pkg/main.qml"));
+ 	}
  
-+    QObject::connect(sv, &scenebackend::SceneObject::firstFrame, []() { qInfo("WEDEBUG first frame"); });
+-    QObject*                   obj = view.rootObject();
+-    scenebackend::SceneObject* sv  = obj->findChild<scenebackend::SceneObject*>();
+-    if (program.get<bool>(OPT_VALID_LAYER)) sv->enableVulkanValid();
+-    if (program.get<bool>(OPT_GRAPHVIZ)) sv->enableGenGraphviz();
+-    sv->setProperty("assets", QUrl::fromLocalFile(program.get<std::string>(ARG_ASSETS).c_str()));
+-    sv->setProperty("source", QUrl::fromLocalFile(program.get<std::string>(ARG_SCENE).c_str()));
+-    sv->setProperty("fps", program.get<int32_t>(OPT_FPS));
+-    sv->setAcceptMouse(true);
+-    sv->setAcceptHover(true);
++    auto configure = [&view, &program]() {
++        QObject*                   obj = view.rootObject();
++        scenebackend::SceneObject* sv  = obj->findChild<scenebackend::SceneObject*>();
++        if (program.get<bool>(OPT_VALID_LAYER)) sv->enableVulkanValid();
++        if (program.get<bool>(OPT_GRAPHVIZ)) sv->enableGenGraphviz();
++        sv->setProperty("scripts", qEnvironmentVariableIsSet("WE_SCRIPTS"));
++        if (qEnvironmentVariableIsSet("WE_USER_DIR"))
++            sv->setProperty("userConfigDir", QUrl::fromLocalFile(qEnvironmentVariable("WE_USER_DIR")));
++        if (int ms = qEnvironmentVariableIntValue("WE_RELOAD_MS"); ms > 0) {
++            auto* t = new QTimer(sv); // re-read user properties periodically
++            QObject::connect(t, &QTimer::timeout, sv, [sv]() { sv->reloadUserProperties(); });
++            t->start(ms);
++        }
++        sv->setProperty("assets", QUrl::fromLocalFile(program.get<std::string>(ARG_ASSETS).c_str()));
++        sv->setProperty("source", QUrl::fromLocalFile(program.get<std::string>(ARG_SCENE).c_str()));
++        sv->setProperty("fps", program.get<int32_t>(OPT_FPS));
++        if (qEnvironmentVariableIsSet("WE_FILL")) sv->setProperty("fillMode", qEnvironmentVariableIntValue("WE_FILL"));
++        sv->setAcceptMouse(true);
++        sv->setAcceptHover(true);
+ 
++        QObject::connect(sv, &scenebackend::SceneObject::firstFrame, []() { qInfo("WEDEBUG first frame"); });
++    };
++    configure();
++    if (int ms = qEnvironmentVariableIntValue("WE_RECREATE_MS"); ms > 0) {
++        // drop the scene and create it again, like Plasma does when the wallpaper type changes
++        auto* t = new QTimer(&view);
++        QObject::connect(t, &QTimer::timeout, &view, [&view, configure]() {
++            const QUrl url = view.source();
++            view.setSource(QUrl());
++            view.setSource(url);
++            configure();
++        });
++        t->start(ms);
++    }
      view.show();
 +    if (qEnvironmentVariableIsSet("WE_SHOT")) {
 +        QString path = qEnvironmentVariable("WE_SHOT");

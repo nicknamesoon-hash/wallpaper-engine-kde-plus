@@ -28,18 +28,284 @@ index 4fdd457..85bbb8f 100644
      <entry name="PauseBatPercent" type="Int">
        <label>Pause Battery Percent</label>
        <default>0</default>
+diff --git a/plugin/contents/ui/Common.qml b/plugin/contents/ui/Common.qml
+index b57700b..4a92732 100644
+--- a/plugin/contents/ui/Common.qml
++++ b/plugin/contents/ui/Common.qml
+@@ -1,5 +1,6 @@
+ pragma Singleton
+ import QtQuick 2.0
++import QtCore
+ 
+ import "js/utils.mjs" as Utils
+ 
+@@ -27,6 +28,10 @@ QtObject {
+         Mpv
+     }
+ 
++    // per-wallpaper settings (same place as pyext.py): <dir>/<wallpaper folder>.json
++    readonly property url userConfigDir:
++        StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/wekde/wallpaper"
++
+     readonly property string version: '0.5.5'
+ 
+     readonly property string repo_url: 'https://github.com/catsout/wallpaper-engine-kde-plugin'
+diff --git a/plugin/contents/ui/backend/QtWebView.qml b/plugin/contents/ui/backend/QtWebView.qml
+index a344be6..4940cb9 100644
+--- a/plugin/contents/ui/backend/QtWebView.qml
++++ b/plugin/contents/ui/backend/QtWebView.qml
+@@ -7,15 +7,88 @@ import "../js/utils.mjs" as Utils
+ Item {
+     id: webItem
+     anchors.fill: parent
+-    property alias source: web.url
++    property url source
+     property bool hasLib: background.hasLib
+     property int fps: background.fps
+-    property var readfile
++    property var pyext
++    // folder of the wallpaper: holds project.json, its name is the key of the user's settings
++    readonly property string wallpaperDir: {
++        const path = decodeURIComponent(Common.urlNative(webItem.source).replace(/[?#].*$/, ''));
++        const m = path.match(/^.*\/431960\/[^\/]+/);
++        return m ? m[0] : path.replace(/\/[^\/]*$/, '');
++    }
++    readonly property var fileTypes: ({
++        image: /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i,
++        video: /\.(webm|mp4|ogv|m4v|mkv)$/i,
++        audio: /\.(mp3|ogg|wav|flac|m4a|opus)$/i
++    })
++    property var sentFiles: ({})
++
++    // properties from project.json with the user's values on top;
++    // the first call sends everything, later calls only what changed
++    function sendUserProperties() {
++        const dir = wallpaperDir;
++        const id = dir.replace(/^.*\//, '');
++        Promise.all([
++            pyext.readfile(dir + "/project.json"),
++            pyext.read_wallpaper_config(id)
++        ]).then(([text, cfg]) => {
++            if(dir !== wallpaperDir || !webobj.loaded) return;
++            const props = ((Utils.parseJson(text) || {}).general || {}).properties || {};
++            const values = (cfg || {}).user_properties || {};
++            Object.keys(values).forEach(k => {
++                if(props[k]) props[k].value = props[k].type === 'file' ? pagePath(values[k]) : values[k];
++            });
++            const old = webobj.userProperties;
++            const changed = {};
++            Object.keys(props).forEach(k => {
++                if(!old || !old[k] || JSON.stringify(old[k].value) !== JSON.stringify(props[k].value))
++                    changed[k] = props[k];
++            });
++            webobj.userProperties = props;
++            if(!old || Object.keys(changed).length > 0)
++                webobj.sigUserProperties(changed);
++            Object.keys(changed).filter(k => props[k].type === 'directory')
++                .forEach(k => sendDirectory(k, props[k]));
++        }).catch(e => console.error("user properties: " + e));
++    }
++    // pages build the address as 'file:///' + path, as on Windows where paths start with "C:/"
++    function pagePath(path) {
++        return String(path || '').replace(/^\/+/, '');
++    }
++    function sendDirectory(name, prop) {
++        const removed = sentFiles[name] || [];
++        const send = (files) => {
++            sentFiles[name] = files;
++            if(files.length || removed.length)
++                webobj.sigDirectoryFiles(name, files, removed, prop.mode === 'fetchall');
++        };
++        if(!prop.value) {
++            send([]);
++            return;
++        }
++        const dir = String(prop.value).replace(/\/+$/, '');
++        const filter = fileTypes[prop.fileType];
++        pyext.get_folder_list(dir, {only_dir: false}).then(res => {
++            send(((res || {}).items || []).map(el => el.name)
++                .filter(n => filter ? filter.test(n)
++                                    : Object.values(fileTypes).some(r => r.test(n)))
++                .sort().map(n => pagePath(dir + '/' + n)));
++        });
++    }
++    function reloadUserProperties() {
++        if(!webobj.loaded) return;
++        sendUserProperties();
++        background.playBriefly();
++    }
++
++    // the page loads only once the user scripts are in place
++    onSourceChanged: if(web.scriptsReady) web.url = source
+ 
+     onFpsChanged: {
+         if(webobj.loaded) {
+             webobj.generalProperties.fps = webItem.fps;
+-            webobj.sigGeneralProperties(webobj.sigGeneralProperties);
++            webobj.sigGeneralProperties(webobj.generalProperties);
+         }
+     }
+ 
+@@ -30,19 +103,18 @@ Item {
+         WebChannel.id: "wpeQml"
+         signal sigGeneralProperties(var properties)
+         signal sigUserProperties(var properties)
++        signal sigDirectoryFiles(string name, var files, var removed, bool fetchall)
+         signal sigAudio(var audioArray)
+         property bool loaded: false
+         property var userProperties 
+         property var generalProperties
+         onLoadedChanged: {
+-            if(!webobj.generalProperties)
+-                webobj.generalProperties = {fps: 24};
++            if(!loaded) return;
++            webobj.generalProperties = {fps: webItem.fps};
+             webobj.sigGeneralProperties(webobj.generalProperties);
+-            readfile(Common.urlNative(background.getWorkshopIDPath()) + "/project.json", function(text) { 
+-                const json = Utils.parseJson(text);
+-                webobj.userProperties = json.general.properties;
+-                webobj.sigUserProperties(webobj.userProperties);
+-            });
++            webobj.userProperties = null;
++            webItem.sentFiles = {};
++            webItem.sendUserProperties();
+         }
+     }
+     WebChannel {
+@@ -60,6 +132,7 @@ Item {
+         webChannel: channel
+ 
+         property bool paused: false
++        property bool scriptsReady: false
+         property bool _init: {
+             settings.fullscreenSupportEnabled = true;
+             settings.autoLoadIconsForPage = false;
+@@ -68,6 +141,8 @@ Item {
+             settings.pdfViewerEnabled = false;
+             settings.showScrollBars = false;
+ 
++            // on by default, but newer Qt drops it when only the next one is set
++            settings.localContentCanAccessFileUrls = true;
+             settings.localContentCanAccessRemoteUrls = true;
+             settings.allowGeolocationOnInsecureOrigins = true;
+             _init = true;
+@@ -78,6 +153,9 @@ Item {
+         //    request.accepted = true;
+         //}
+         onLoadingChanged: (loadingInfo) => {
++            // a new page has to get its properties again
++            if(loadingInfo.status == WebEngineView.LoadStartedStatus)
++                webobj.loaded = false;
+             if(loadingInfo.status == WebEngineView.LoadSucceededStatus) {
+                 // check pause after load
+                 if(paused) {
+@@ -100,7 +178,8 @@ Item {
+         }
+ 
+         Component.onCompleted: {
+-            userScripts.insert([
++            // one by one: given a longer array, newer Qt keeps only its last script
++            [
+                 {
+                     injectionPoint: WebEngineScript.DocumentCreation,
+                     worldId: WebEngineScript.MainWorld,
+@@ -118,6 +197,12 @@ Item {
+                             else
+                                 window.wallpaperRAed = listener;
+                         }
++                        window.__wpeFiles = {};
++                        window.wallpaperRequestRandomFileForProperty = function(name, callback) {
++                            const files = window.__wpeFiles[name] || [];
++                            const file = files.length ? files[Math.floor(Math.random() * files.length)] : '';
++                            setTimeout(() => callback(name, file), 0);
++                        }
+                     `
+                 },
+                 {
+@@ -128,21 +213,28 @@ Item {
+                         new QWebChannel(qt.webChannelTransport, function(channel) {
+                             window.wpeQml = channel.objects.wpeQml;
+                             const wpeQml = window.wpeQml;
+-                            const propertyListener = window.wallpaperPropertyListener;
++                            const callListener = function(name, ...args) {
++                                const l = window.wallpaperPropertyListener;
++                                if(l && typeof l[name] === 'function') l[name](...args);
++                            };
+                             if(window.wallpaperRAed)
+                                 wpeQml.sigAudio.connect(window.wallpaperRAed);
+-                            if(propertyListener) {
+-                                if(propertyListener.applyGeneralProperties)
+-                                    wpeQml.sigGeneralProperties.connect(propertyListener.applyGeneralProperties);
+-                                if(propertyListener.applyUserProperties)
+-                                    wpeQml.sigUserProperties.connect(propertyListener.applyUserProperties);
+-                            }
++                            wpeQml.sigGeneralProperties.connect(p => callListener('applyGeneralProperties', p));
++                            wpeQml.sigUserProperties.connect(p => callListener('applyUserProperties', p));
++                            wpeQml.sigDirectoryFiles.connect((name, files, removed, fetchall) => {
++                                window.__wpeFiles[name] = files;
++                                if(!fetchall) return;
++                                if(removed.length) callListener('userDirectoryFilesRemoved', name, removed);
++                                if(files.length) callListener('userDirectoryFilesAddedOrChanged', name, files);
++                            });
+                             wpeQml.loaded = true;
+                         });
+                         document.getElementsByTagName('body')[0].ondragstart = function() { return false; }
+                         `
+                 }
+-            ])
++            ].forEach(script => userScripts.insert([script]));
++            scriptsReady = true;
++            web.url = webItem.source;
+             background.nowBackend = 'QtWebEngine';
+         }
+ 
 diff --git a/plugin/contents/ui/backend/Scene.qml b/plugin/contents/ui/backend/Scene.qml
-index bf3ea25..b9490f8 100644
+index bf3ea25..b188a44 100644
 --- a/plugin/contents/ui/backend/Scene.qml
 +++ b/plugin/contents/ui/backend/Scene.qml
-@@ -29,6 +29,7 @@ Item{
+@@ -8,6 +8,7 @@ Item{
+     property alias source: player.source
+     property string assets: "assets"
+     property int displayMode: background.displayMode
++    property bool userReload: false
+     property var volumeFade: Common.createVolumeFade(
+         sceneItem, 
+         Qt.binding(function() { return background.mute ? 0 : background.volume; }),
+@@ -29,6 +30,8 @@ Item{
          fps: background.fps
          muted: background.mute
          speed: background.speed
 +        scripts: background.experimentalScripts
++        userConfigDir: Common.userConfigDir
          assets: sceneItem.assets
          Component.onCompleted: {
              player.setAcceptMouse(true);
+@@ -39,6 +42,10 @@ Item{
+             target: player
+             function onFirstFrame() {
+                 background.sig_backendFirstFrame('scene');
++                if(sceneItem.userReload) {
++                    sceneItem.userReload = false;
++                    background.playBriefly();
++                }
+             }
+         }
+     }
+@@ -56,6 +63,14 @@ Item{
+         player.pause();
+     }
+     
++    // the user changed this wallpaper's own settings
++    function reloadUserProperties() {
++        userReload = true;
++        player.reloadUserProperties();
++        // show the result even if the wallpaper is paused now
++        background.playBriefly();
++    }
++
+     function getMouseTarget() {
+         return Qt.binding(function() { return player; })
+     }
 diff --git a/plugin/contents/ui/config.qml b/plugin/contents/ui/config.qml
 index dd4f6a4..dd551f0 100644
 --- a/plugin/contents/ui/config.qml
@@ -54,7 +320,7 @@ index dd4f6a4..dd551f0 100644
      property int    cfg_DisplayMode
      property int    cfg_PauseMode
 diff --git a/plugin/contents/ui/main.qml b/plugin/contents/ui/main.qml
-index 25ea65d..5a12f40 100644
+index 25ea65d..da3b345 100644
 --- a/plugin/contents/ui/main.qml
 +++ b/plugin/contents/ui/main.qml
 @@ -25,6 +25,8 @@ Rectangle {
@@ -66,7 +332,12 @@ index 25ea65d..5a12f40 100644
      property int    pauseBatPercent: wallpaper.configuration.PauseBatPercent
  
      
-@@ -51,19 +53,22 @@ Rectangle {
+@@ -48,22 +50,27 @@ Rectangle {
+     property bool   perOptChanged: wallpaper.configuration.PerOptChanged
+     onPerOptChangedChanged: {
+         pyext.read_wallpaper_config(workshopid).then((res) => this.curOpt = res);
++        if(backendLoader.item && backendLoader.item.reloadUserProperties)
++            backendLoader.item.reloadUserProperties();
      }
  
      // auto pause
@@ -97,6 +368,28 @@ index 25ea65d..5a12f40 100644
          }
      }
  
+@@ -239,6 +246,12 @@ Rectangle {
+         onTriggered: { background.autoPause(); }
+     }
+     // lauch pause end
++    // play for a few seconds, then go back to what auto pause wants
++    function playBriefly() {
++        if(!backendLoader.item) return;
++        backendLoader.item.play();
++        playTimer.restart();
++    }
+ 
+     // As always autoplay for refresh lastframe, sourceChange need autoPause
+     // need a time for delay, which is needed for refresh
+@@ -326,7 +339,7 @@ Rectangle {
+                 break;
+             case 'web':
+                 qmlsource = "backend/QtWebView.qml";
+-                properties = {readfile: pyext.readfile};
++                properties = {pyext: pyext};
+                 break;
+             case 'scene':
+                 if(background.hasLib) {
 diff --git a/plugin/contents/ui/page/SettingPage.qml b/plugin/contents/ui/page/SettingPage.qml
 index 3883ba1..b65cd22 100644
 --- a/plugin/contents/ui/page/SettingPage.qml

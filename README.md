@@ -17,6 +17,10 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
   instead of killing plasmashell.
 - **No GPU hangs on AMD.** Every sampler a shader declares now gets a fallback texture. Unbound
   descriptors used to hang the GPU ring and freeze the screen.
+- **Safe to close at any time.** Switching the wallpaper or logging out while a scene is still
+  loading stops the load instead of crashing. The same goes for running out of video memory.
+- **Numbers parse the same in every locale.** With a decimal-comma locale, `0.5` could be read
+  as `0`.
 - **Automatic shader repair.** Many workshop effect shaders are written in HLSL style, which
   GLSL rejects. When a shader fails to compile, the renderer reads the compiler errors and
   rewrites the offending lines, then tries again, up to 16 times. It handles these cases:
@@ -35,7 +39,8 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
 - **Keyframe animations** for layer properties (alpha, color, origin, scale, angles). Bezier
   handles and single, loop and mirror modes are supported.
 - **Parenting.** Child layers follow their parent's transform.
-- **User properties.** The values and conditions in `project.json` are applied to the scene.
+- **User properties.** The values and conditions in `project.json` are applied to the scene, with
+  the user's own values on top (see [Per-wallpaper settings](#per-wallpaper-settings)).
 - **Text layers.** Text is drawn with Qt, using the scene's font, size and alignment, and can be
   updated by scripts.
 - **Newer formats:** textures in TEXB0004, puppet models in MDLV0023 (including the
@@ -48,6 +53,9 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
   is how Wallpaper Engine itself shows scenes, is now the default display mode. In *fit* mode the
   final pass draws only the scene rectangle, so the bars stay clean black instead of showing
   off-scene layers and the scene's clear color.
+- **Fullscreen and project layers.** Post-processing layers that cover the whole screen (tint,
+  scan lines, vignette) are drawn over the screen instead of a tiny quad, and project layers no
+  longer squeeze scenes with other proportions.
 
 ### SceneScript (experimental, off by default)
 - A QJSEngine runtime that runs the wallpaper's ES-module scripts, with a 2 s watchdog.
@@ -59,6 +67,26 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
 - Scripts can change a layer's origin, angles, scale, visibility, color, alpha and text.
 - Audio buffers are a silent stub, so the API exists but sound reactivity does not work.
 
+### Per-wallpaper settings
+Many authors ship settings with their wallpaper: colors, sliders, switches, lists, texts, custom
+images. The manager shows them in **«Параметри цих шпалер…»** ("Settings of this wallpaper"), and
+the plugin applies them to the running wallpaper.
+- Supported types: `bool`, `slider`, `color`, `combo`, `textinput`, `scenetexture` (your own
+  image), `file` and `directory`. Rows are shown or hidden by the author's conditions.
+- Scenes reload with the new values. Web pages get them live through
+  `wallpaperPropertyListener`, including folder contents and
+  `wallpaperRequestRandomFileForProperty`.
+- Only values that differ from the author's defaults are stored, under `user_properties` in
+  `~/.config/wekde/wallpaper/<folder name>.json`.
+- Settings that the wallpaper reads from its scripts need scene scripts turned on.
+- Shortcut launchers (`usershortcut`) are not supported.
+
+### Web wallpapers
+- Pages receive their properties again. With newer Qt only the last injected script was kept,
+  so the page never got `QWebChannel`.
+- Pages can load their own local files again (scripts, images). Newer Qt turned this off as a
+  side effect of allowing remote URLs.
+
 ### Plugin settings
 - **Pause when locked:** pauses while the screen is locked or the lid is closed. On by default.
 - **Scene scripts (experimental).**
@@ -67,6 +95,7 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
 A PySide6 desktop app:
 - Browse installed workshop wallpapers with a search box and filters by type.
   Each wallpaper shows whether it is compatible. 18+ items are hidden by default.
+- Edit the settings that the wallpaper's author provides.
 - Apply a wallpaper to every Plasma desktop in one click.
 - Download new wallpapers through the Steam Workshop (`steam://` links, so your Steam
   subscriptions stay the source of truth).
@@ -139,6 +168,9 @@ The viewer reads these debug environment variables:
 | `WE_DEBUG_ONLY=id,id` / `WE_DEBUG_HIDE=id,id` | Draw only, or hide, these layers |
 | `WE_EXIT_AFTER_PARSE=1` | Exit right after the scene is parsed |
 | `WE_FILL=0/1/2` | Display mode: stretch, fit or crop (default crop) |
+| `WE_USER_DIR=dir` | Folder with per-wallpaper settings (`<folder name>.json`) |
+| `WE_RELOAD_MS=n` | Read those settings again every `n` ms |
+| `WE_RECREATE_MS=n` | Destroy and create the scene again every `n` ms (shutdown test) |
 | `WE_NO_ANIM`, `WE_NO_TEXT`, `WE_NO_PARENT`, `WE_NO_USERPROPS`, `WE_NO_PUPPET_ANIM` | Turn off one feature for A/B tests |
 
 ## Known issues
@@ -148,7 +180,9 @@ The viewer reads these debug environment variables:
   mismatched vector types, and `ApplyBlending` overloads).
 - A few puppet models use animation data that is not understood yet, so they stay static.
 - There is no bloom, real HDR output, shadow maps or audio reactivity.
-- Video and web wallpapers behave as in upstream.
+- Video wallpapers behave as in upstream.
+- Scripts attached to the scene's general settings (for example a scripted clear color) do not run.
+- Media integration (track title, cover art) is not available to scenes or web pages.
 
 ## Credits and license
 
