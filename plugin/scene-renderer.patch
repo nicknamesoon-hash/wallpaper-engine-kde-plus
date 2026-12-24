@@ -1,5 +1,5 @@
 diff --git a/qml_helper/SceneBackend.cpp b/qml_helper/SceneBackend.cpp
-index 4179e46..7157fa3 100644
+index 4179e46..ad6d488 100644
 --- a/qml_helper/SceneBackend.cpp
 +++ b/qml_helper/SceneBackend.cpp
 @@ -1,3 +1,5 @@
@@ -42,6 +42,22 @@ index 4179e46..7157fa3 100644
          });
          m_scene->setPropertyObject(wallpaper::PROPERTY_FIRST_FRAME_CALLBACK, cb);
          // this send to looper, not in this thread
+@@ -147,13 +157,13 @@ public slots:
+                         exh->height,
+                         exh->fd);
+                 ExTex ex_tex;
+-                int   fd    = exh->fd;
+                 uint  gltex = m_glex.genExTexture(*exh);
+ 
+                 ex_tex.gltex = gltex;
+                 ex_tex.qsg   = createTextureFromGl(gltex, QSize(exh->width, exh->height), m_window);
+                 texs_map[id] = ex_tex;
+-                close(fd);
++                // GL owns the fd after the import and closes it. Closing it here again would hit
++                // whatever another thread opened in the meantime under the same number.
+             }
+             auto& newtex = texs_map.at(id);
+             if (newtex.qsg != nullptr)
 @@ -173,6 +183,12 @@ public slots:
      }
  
@@ -139,6 +155,28 @@ index 69b2d2b..24fbcc4 100644
  
  public:
      static void on_update(void* ctx);
+diff --git a/src/Audio/include/Audio/SoundControl.h b/src/Audio/include/Audio/SoundControl.h
+new file mode 100644
+index 0000000..0fe7593
+--- /dev/null
++++ b/src/Audio/include/Audio/SoundControl.h
+@@ -0,0 +1,16 @@
++#pragma once
++#include <atomic>
++
++namespace wallpaper
++{
++namespace audio
++{
++// Shared between the script (render thread) and the audio callback.
++struct SoundControl {
++    std::atomic<bool>  playing { true };
++    std::atomic<bool>  restart { false }; // begin from the first file next time
++    std::atomic<bool>  ended { false };   // a sound with playback mode "single" finished
++    std::atomic<float> volume { 1.0f };
++};
++} // namespace audio
++} // namespace wallpaper
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 8dd28c9..5e9c5b4 100644
 --- a/src/CMakeLists.txt
@@ -171,27 +209,183 @@ index 8dd28c9..5e9c5b4 100644
  target_include_directories(${PROJECT_NAME} PUBLIC . Swapchain)
 +target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
  set_property(TARGET ${PROJECT_NAME} PROPERTY POSITION_INDEPENDENT_CODE ON)
+diff --git a/src/Fs/include/Fs/VFS.h b/src/Fs/include/Fs/VFS.h
+index f18084d..3128d11 100644
+--- a/src/Fs/include/Fs/VFS.h
++++ b/src/Fs/include/Fs/VFS.h
+@@ -18,7 +18,7 @@ namespace  fs
+  * not resolve "." "..", empty dir name as this using full path match
+  */
+ 
+-class VFS : NoCopy,NoMove {
++class VFS : NoCopy,NoMove, public std::enable_shared_from_this<VFS> {
+ public:
+ 	struct MountedFs {
+ 		std::string name;
 diff --git a/src/Interface/IShaderValueUpdater.h b/src/Interface/IShaderValueUpdater.h
-index 9ebb6f8..036e60a 100644
+index 9ebb6f8..c5ea144 100644
 --- a/src/Interface/IShaderValueUpdater.h
 +++ b/src/Interface/IShaderValueUpdater.h
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,9 @@
  
  #include <functional>
  #include <string_view>
 +#include <array>
++#include <string>
++#include <vector>
  
  namespace wallpaper
  {
-@@ -30,5 +31,8 @@ public:
+@@ -30,5 +33,10 @@ public:
      virtual void MouseInput(double x, double y) = 0;
      virtual void SetTexelSize(float x, float y) = 0;
      virtual void SetScreenSize(i32 w, i32 h)    = 0;
 +
 +    // experimental SceneScript support: per-node color/alpha (rgba) override
 +    virtual void SetColorOverride(SceneNode*, const std::array<float, 4>&) {}
++    // experimental SceneScript support: per-node value of one uniform
++    virtual void SetUniformOverride(SceneNode*, const std::string&, const std::vector<float>&) {}
  };
  } // namespace wallpaper
+diff --git a/src/Looper/Looper.cpp b/src/Looper/Looper.cpp
+index b6c178b..b8c1577 100644
+--- a/src/Looper/Looper.cpp
++++ b/src/Looper/Looper.cpp
+@@ -41,15 +41,14 @@ status_t Looper::start() {
+     if (m_running) return status_t::INVALID_OPERATION;
+     // using weak_ptr to allow looper deleted at looper->loop() end
+     std::weak_ptr<Looper> wlooper = shared_from_this();
+-    m_thread                      = std::thread(
+-        [](std::weak_ptr<Looper> wlooper) {
+-            Looper* looper = nullptr;
+-            {
+-                looper = wlooper.lock().get();
+-                LOG_INFO("%s looper started", looper->name().data());
+-                looper->m_running = true;
+-            }
++    // Set here and not in the thread: a looper that is destroyed before its thread got going
++    // has to be joined as well.
++    m_running = true;
++    m_thread  = std::thread(
++        [](Looper* looper, std::weak_ptr<Looper> wlooper) {
++            // the destructor joins this thread, so the pointer is valid here
+             std::string name { looper->name() };
++            LOG_INFO("%s looper started", name.c_str());
+             // expired is safe here
+             // 1. looper deleted at another thread, will join this, expired() allways true
+             // 2. looper deleted at this thread, only in loop(), expired() reliable
+@@ -57,6 +56,7 @@ status_t Looper::start() {
+             }
+             LOG_INFO("%s looper stopped", name.c_str());
+         },
++        this,
+         wlooper);
+     return status_t::OK;
+ }
+diff --git a/src/Particle/ParticleSystem.cpp b/src/Particle/ParticleSystem.cpp
+index 43b5beb..cc9df39 100644
+--- a/src/Particle/ParticleSystem.cpp
++++ b/src/Particle/ParticleSystem.cpp
+@@ -11,6 +11,21 @@
+ 
+ using namespace wallpaper;
+ 
++void ParticleDynamic::Set(const std::string& name, const std::vector<float>& v) {
++    if (v.empty()) return;
++    if (name == "count") count = v[0];
++    else if (name == "rate") rate = v[0];
++    else if (name == "alpha") alpha = v[0];
++    else if (name == "size") size = v[0];
++    else if (name == "lifetime") lifetime = v[0];
++    else if (name == "speed") speed = v[0];
++    else if ((name == "color" || name == "colorn") && v.size() >= 3) {
++        const float k = name == "color" ? 1.0f / 255.0f : 1.0f;
++        hasColor      = true;
++        color         = { v[0] * k, v[1] * k, v[2] * k };
++    }
++}
++
+ void ParticleInstance::Refresh() {
+     SetDeath(false);
+     SetNoLiveParticle(false);
+@@ -82,7 +97,10 @@ ParticleInstance* ParticleSubSystem::QueryNewInstance() {
+ 
+ void ParticleSubSystem::Emitt() {
+     double frameTime    = m_sys.scene.frameTime;
+-    double particleTime = frameTime * m_rate;
++    double particleTime = frameTime * (m_dynamic ? std::max(m_dynamic->rate, 0.0) : m_rate);
++    double emitTime     = particleTime * (m_dynamic ? std::max(m_dynamic->count, 0.0) : 1.0);
++    // count 0: nothing new appears, what is already flying lives on
++    const bool can_emit = ! m_dynamic || m_dynamic->count > 0.0;
+     m_time += particleTime;
+ 
+     if (m_spawn_type == SpawnType::STATIC) {
+@@ -135,9 +153,9 @@ void ParticleSubSystem::Emitt() {
+             inst->ParticlesVec().clear();
+         }
+ 
+-        if (! inst->IsDeath()) {
++        if (! inst->IsDeath() && can_emit) {
+             for (auto& emittOp : m_emiters) {
+-                emittOp(inst->ParticlesVec(), m_initializers, m_maxcount, particleTime);
++                emittOp(inst->ParticlesVec(), m_initializers, m_maxcount, emitTime);
+             }
+         }
+ 
+diff --git a/src/Particle/include/Particle/ParticleSystem.h b/src/Particle/include/Particle/ParticleSystem.h
+index 1143679..7ebaeb8 100644
+--- a/src/Particle/include/Particle/ParticleSystem.h
++++ b/src/Particle/include/Particle/ParticleSystem.h
+@@ -4,7 +4,10 @@
+ #include "Core/NoCopyMove.hpp"
+ #include "Core/MapSet.hpp"
+ 
++#include <array>
+ #include <memory>
++#include <string>
++#include <vector>
+ 
+ namespace wallpaper
+ {
+@@ -17,6 +20,20 @@ enum class ParticleAnimationMode
+ 
+ class ParticleSystem;
+ 
++// instance overrides that a script changes while the scene runs
++struct ParticleDynamic {
++    double               count { 1.0 };
++    double               rate { 1.0 };
++    float                alpha { 1.0f };
++    float                size { 1.0f };
++    float                lifetime { 1.0f };
++    float                speed { 1.0f };
++    bool                 hasColor { false };
++    std::array<float, 3> color { 1.0f, 1.0f, 1.0f }; // 0..1
++
++    void Set(const std::string& name, const std::vector<float>& v);
++};
++
+ class ParticleInstance : NoCopy, NoMove {
+ public:
+     struct BoundedData {
+@@ -76,6 +93,8 @@ public:
+     std::span<const ParticleControlpoint> Controlpoints() const;
+     std::span<ParticleControlpoint>       Controlpoints();
+ 
++    void SetDynamic(std::shared_ptr<const ParticleDynamic> d) { m_dynamic = std::move(d); }
++
+     SpawnType Type() const;
+     u32       MaxInstanceCount() const;
+ 
+@@ -96,6 +115,8 @@ private:
+     double               m_rate;
+     double               m_time;
+ 
++    std::shared_ptr<const ParticleDynamic> m_dynamic;
++
+     std::vector<std::unique_ptr<ParticleSubSystem>> m_children;
+     std::vector<std::unique_ptr<ParticleInstance>>  m_instances;
+ 
 diff --git a/src/Scene/CMakeLists.txt b/src/Scene/CMakeLists.txt
 index 6baf7a6..4923763 100644
 --- a/src/Scene/CMakeLists.txt
@@ -204,12 +398,58 @@ index 6baf7a6..4923763 100644
  SceneVertexArray.cpp
  SceneShader.cpp
  )
+diff --git a/src/Scene/Scene.cpp b/src/Scene/Scene.cpp
+index d639029..ac1ea8e 100644
+--- a/src/Scene/Scene.cpp
++++ b/src/Scene/Scene.cpp
+@@ -4,6 +4,7 @@
+ #include "Interface/IImageParser.h"
+ #include "Interface/IShaderValueUpdater.h"
+ #include "Particle/ParticleSystem.h"
++#include "SceneImageEffectLayer.h"
+ 
+ namespace wallpaper 
+ {
+@@ -11,6 +12,33 @@ namespace wallpaper
+ Scene::Scene(): sceneGraph(std::make_shared<SceneNode>()) ,paritileSys(std::make_unique<ParticleSystem>(*this)) {}
+ Scene::~Scene() = default;
+ 
++void SceneScriptSlot::Apply(Scene& scene) const {
++    if (value.empty()) return;
++    switch (kind) {
++    case Kind::Uniform:
++        if (node != nullptr && scene.shaderValueUpdater)
++            scene.shaderValueUpdater->SetUniformOverride(node, uniform, value);
++        break;
++    case Kind::EffectVisible:
++        if (effect && effectLayer) {
++            effect->enabled = value[0] > 0.5f;
++            effectLayer->UpdateEffectState();
++        }
++        break;
++    case Kind::Particle:
++        if (particle) particle->Set(name, value);
++        break;
++    case Kind::General:
++        if (name == "zoom" && value[0] > 0.01f) {
++            scene.zoomChanged = scene.zoomChanged || scene.zoom != (double)value[0];
++            scene.zoom        = value[0];
++        } else if (name == "clearcolor" && value.size() >= 3) {
++            for (std::size_t i = 0; i < 3; i++) scene.clearColor[i] = value[i];
++        }
++        break;
++    }
++}
++
+ }
+ 
+ 
 diff --git a/src/Scene/SceneAnimation.cpp b/src/Scene/SceneAnimation.cpp
 new file mode 100644
-index 0000000..073a7ce
+index 0000000..a49d12f
 --- /dev/null
 +++ b/src/Scene/SceneAnimation.cpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,68 @@
 +#include "SceneAnimation.h"
 +
 +#include <algorithm>
@@ -229,6 +469,10 @@ index 0000000..073a7ce
 +    if (channel >= channels.size()) return fallback;
 +    const auto& keys = channels[channel];
 +    if (keys.empty()) return fallback;
++    return EvaluateKeys(keys, paused ? 0.0 : seconds) + (relative ? fallback : 0.0f);
++}
++
++float SceneAnimTrack::EvaluateKeys(const std::vector<SceneAnimKey>& keys, double seconds) const {
 +    if (keys.size() == 1) return keys[0].value;
 +
 +    double total = length > 0.0f ? length : keys.back().frame;
@@ -275,7 +519,7 @@ index 0000000..073a7ce
 +    return Bezier(y0, y1, y2, y3, s);
 +}
 diff --git a/src/Scene/SceneImageEffectLayer.cpp b/src/Scene/SceneImageEffectLayer.cpp
-index 31fbe49..ca71202 100644
+index 31fbe49..ebd09a2 100644
 --- a/src/Scene/SceneImageEffectLayer.cpp
 +++ b/src/Scene/SceneImageEffectLayer.cpp
 @@ -2,6 +2,7 @@
@@ -286,15 +530,65 @@ index 31fbe49..ca71202 100644
  #include "Core/StringHelper.hpp"
  
  using namespace wallpaper;
-@@ -64,7 +65,7 @@ void SceneImageEffectLayer::ResolveEffect(const SceneMesh& default_mesh,
-         auto& material      = *mesh.Material();
-         {
-             material.blenmode = m_final_blend;
--            last_output->sceneNode->SetCamera(std::string());
-+            last_output->sceneNode->SetCamera(m_fullscreen ? std::string(effect_cam) : std::string());
-             last_output->sceneNode->CopyTrans(*m_final_node);
-             mesh.ChangeMeshDataFrom(*m_final_mesh);
+@@ -24,6 +25,7 @@ void SceneImageEffectLayer::ResolveEffect(const SceneMesh& default_mesh,
+     auto default_node = SceneNode();
+ 
+     SceneImageEffectNode* last_output { nullptr };
++    std::string           last_input; // what the last effect reads
+     for (auto& eff : m_effects) {
+         for (auto& cmd : eff->commands) {
+             if (sstart_with(cmd.src, WE_EFFECT_PPONG_PREFIX_A)) cmd.src = ppong_a;
+@@ -56,17 +58,42 @@ void SceneImageEffectLayer::ResolveEffect(const SceneMesh& default_mesh,
+                 },
+                 ppong_a);
          }
++        last_input = ppong_a;
+         swap_pp();
+     }
++    // the pass that puts the result on the screen
++    auto to_screen = [&](SceneNode& node) {
++        auto& mesh                = *node.Mesh();
++        mesh.Material()->blenmode = m_final_blend;
++        node.SetCamera(m_fullscreen ? std::string(effect_cam) : std::string());
++        node.SetTransProxy(m_final_node.get()); // moves with the layer
++        mesh.ChangeMeshDataFrom(*m_final_mesh);
++    };
+     if (last_output != nullptr) {
+         last_output->output = SpecTex_Default;
+-        auto& mesh          = *(last_output->sceneNode->Mesh());
+-        auto& material      = *mesh.Material();
+-        {
+-            material.blenmode = m_final_blend;
+-            last_output->sceneNode->SetCamera(std::string());
+-            last_output->sceneNode->CopyTrans(*m_final_node);
+-            mesh.ChangeMeshDataFrom(*m_final_mesh);
+-        }
++        to_screen(*last_output->sceneNode);
++    }
++    if (m_bypass) {
++        auto& texs = m_bypass->Mesh()->Material()->textures;
++        if (texs.empty()) texs.resize(1);
++        texs[0] = last_input;
++        to_screen(*m_bypass);
++        m_bypass->SetPingPong(m_pingpong_a, m_pingpong_b);
++        for (auto& eff : m_effects)
++            for (auto& n : eff->nodes) n.sceneNode->SetPingPong(m_pingpong_a, m_pingpong_b);
++        UpdateEffectState();
++    }
++}
++
++void SceneImageEffectLayer::UpdateEffectState() {
++    if (! m_bypass) return;
++    bool swapped = false, last_on = true, last_swapped = false;
++    for (auto& eff : m_effects) {
++        for (auto& n : eff->nodes) n.sceneNode->SetEffectState(eff->enabled, swapped);
++        last_on      = eff->enabled;
++        last_swapped = swapped;
++        // a skipped effect leaves the image in its input buffer
++        if (! eff->enabled) swapped = ! swapped;
+     }
++    m_bypass->SetEffectState(! last_on, last_swapped);
+ }
 diff --git a/src/Scene/SceneNode.cpp b/src/Scene/SceneNode.cpp
 index 11c6c6b..5e6cb47 100644
 --- a/src/Scene/SceneNode.cpp
@@ -309,7 +603,7 @@ index 11c6c6b..5e6cb47 100644
      }
  }
 diff --git a/src/Scene/include/Scene/Scene.h b/src/Scene/include/Scene/Scene.h
-index c4968aa..421780f 100644
+index c4968aa..49d1ec7 100644
 --- a/src/Scene/include/Scene/Scene.h
 +++ b/src/Scene/include/Scene/Scene.h
 @@ -1,10 +1,14 @@
@@ -327,16 +621,52 @@ index c4968aa..421780f 100644
  
  #include "Core/NoCopyMove.hpp"
  
-@@ -18,6 +22,35 @@ namespace fs
+@@ -18,6 +22,74 @@ namespace fs
  {
  class VFS;
  }
++
++namespace audio
++{
++struct SoundControl;
++}
++struct ParticleDynamic;
++struct SceneImageEffect;
++class SceneImageEffectLayer;
++class Scene;
 +
 +// One property of a layer driven by a SceneScript (experimental)
 +struct SceneScriptBinding {
 +    std::string property;
 +    std::string source;
 +    std::string scriptProperties; // json object with user values
++    i32         slot { -1 };      // index into Scene::scriptSlots, -1: the layer's own property
++};
++
++// A scripted value that is not a property of the layer itself: a setting of an effect, the
++// visibility of an effect, a particle override or a general setting of the scene.
++struct SceneScriptSlot {
++    enum class Kind
++    {
++        Uniform,
++        EffectVisible,
++        Particle,
++        General,
++    };
++    Kind               kind { Kind::Uniform };
++    std::string        name;       // shader constant, particle override or general setting
++    std::string        effectName; // shown to scripts as thisObject.name
++    std::vector<float> value;      // current value
++    bool               isBool { false };
++
++    // where the value goes; empty when the layer or the effect is not loaded
++    SceneNode*                             node { nullptr };
++    std::string                            uniform;
++    std::shared_ptr<SceneImageEffectLayer> effectLayer;
++    std::shared_ptr<SceneImageEffect>      effect;
++    std::shared_ptr<ParticleDynamic>       particle;
++
++    void Apply(Scene&) const;
 +};
 +
 +// A layer as seen by SceneScripts. node may be null for unsupported layer kinds (e.g. text).
@@ -348,6 +678,7 @@ index c4968aa..421780f 100644
 +    SceneNode*              transNode { nullptr };
 +    std::vector<SceneNode*> matNodes;
 +    std::array<float, 3>    translateOffset { 0.0f, 0.0f, 0.0f };
++    std::array<float, 2>    anchor { 0.0f, 0.0f }; // middle of the layer, seen from the origin
 +    std::array<float, 3>    origin { 0.0f, 0.0f, 0.0f };
 +    std::array<float, 3>    scale { 1.0f, 1.0f, 1.0f };
 +    std::array<float, 3>    angles { 0.0f, 0.0f, 0.0f }; // radians
@@ -357,13 +688,24 @@ index c4968aa..421780f 100644
 +    bool                    visible { true };
 +    std::vector<SceneNode*> allNodes; // every node drawing this layer (effects included)
 +    std::string             text;
-+    std::vector<SceneScriptBinding> bindings;
++    float                   volume { 1.0f };
++    std::shared_ptr<audio::SoundControl> sound; // sound layers only
++    std::vector<SceneScriptBinding>      bindings;
 +};
 +
  class Scene : NoCopy, NoMove {
  public:
      Scene();
-@@ -50,6 +83,22 @@ public:
+@@ -34,7 +106,7 @@ public:
+     std::shared_ptr<SceneNode>           sceneGraph;
+     std::unique_ptr<IShaderValueUpdater> shaderValueUpdater;
+     std::unique_ptr<IImageParser>        imageParser;
+-    std::unique_ptr<fs::VFS>             vfs;
++    std::shared_ptr<fs::VFS>             vfs; // shared with the sounds
+ 
+     std::string scene_id { "unknown_id" };
+ 
+@@ -50,6 +122,27 @@ public:
      std::array<float, 3> clearColor { 1.0f, 1.0f, 1.0f };
  
      double elapsingTime { 0.0f }, frameTime { 0.0f };
@@ -383,15 +725,20 @@ index c4968aa..421780f 100644
 +    bool                          scriptsEnabled { false };
 +    std::string                   userPropertiesJson; // project.json general.properties
 +    std::vector<SceneScriptLayer> scriptLayers;
++    std::vector<SceneScriptSlot>  scriptSlots;
++
++    double zoom { 1.0 }; // camera zoom of the general settings
++    bool   zoomChanged { false };
++
      void   PassFrameTime(double t) {
            frameTime = t;
            elapsingTime += t;
 diff --git a/src/Scene/include/Scene/SceneAnimation.h b/src/Scene/include/Scene/SceneAnimation.h
 new file mode 100644
-index 0000000..7542f8c
+index 0000000..1d69d50
 --- /dev/null
 +++ b/src/Scene/include/Scene/SceneAnimation.h
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,61 @@
 +#pragma once
 +// Keyframe animations of layer properties (Wallpaper Engine timeline animations):
 +// {"animation": {"c0": [keyframes], "c1": ..., "options": {fps, length, mode}}, "value": v}
@@ -434,6 +781,8 @@ index 0000000..7542f8c
 +    Mode                                     mode { Mode::Loop };
 +    float                                    fps { 30.0f };
 +    float                                    length { 0.0f }; // frames
++    bool                                     relative { false }; // keys are added to the saved value
++    bool                                     paused { false }; // waits for a script
 +    std::array<std::vector<SceneAnimKey>, 3> channels;
 +
 +    // targets and static values of the layer
@@ -448,13 +797,22 @@ index 0000000..7542f8c
 +
 +    // value of one channel at a time in seconds
 +    float Evaluate(usize channel, double seconds, float fallback) const;
++    float EvaluateKeys(const std::vector<SceneAnimKey>& keys, double seconds) const;
 +};
 +} // namespace wallpaper
 diff --git a/src/Scene/include/Scene/SceneImageEffectLayer.h b/src/Scene/include/Scene/SceneImageEffectLayer.h
-index 0dae058..33b3aea 100644
+index 0dae058..3143b01 100644
 --- a/src/Scene/include/Scene/SceneImageEffectLayer.h
 +++ b/src/Scene/include/Scene/SceneImageEffectLayer.h
-@@ -45,6 +45,8 @@ public:
+@@ -31,6 +31,7 @@ struct SceneImageEffect {
+     };
+     std::vector<Command>            commands;
+     std::list<SceneImageEffectNode> nodes;
++    bool                            enabled { true };
+ };
+ 
+ class SceneImageEffectLayer {
+@@ -45,9 +46,19 @@ public:
      SceneMesh&  FinalMesh() const { return *m_final_mesh; }
      SceneNode&  FinalNode() const { return *m_final_node; }
      void        SetFinalBlend(BlendMode m) { m_final_blend = m; }
@@ -463,16 +821,29 @@ index 0dae058..33b3aea 100644
  
      void ResolveEffect(const SceneMesh& defualt_mesh, std::string_view effect_cam);
  
-@@ -58,6 +60,7 @@ private:
++    // Effects of this layer can be switched on and off while the scene runs. Disabled
++    // effects are skipped, and `bypass` draws the layer when the last effect is off.
++    void SetSwitchable(std::shared_ptr<SceneNode> bypass) { m_bypass = std::move(bypass); }
++    bool Switchable() const { return m_bypass != nullptr; }
++    SceneNode* Bypass() const { return m_bypass.get(); }
++    // call after changing SceneImageEffect::enabled
++    void UpdateEffectState();
++
+ private:
+     SceneNode*  m_worldNode;
+     std::string m_pingpong_a;
+@@ -58,6 +69,9 @@ private:
      std::unique_ptr<SceneMesh> m_final_mesh;
      std::unique_ptr<SceneNode> m_final_node;
      BlendMode                  m_final_blend;
 +    bool m_fullscreen { false };
++
++    std::shared_ptr<SceneNode> m_bypass;
  
      std::vector<std::shared_ptr<SceneImageEffect>> m_effects;
  };
 diff --git a/src/Scene/include/Scene/SceneNode.h b/src/Scene/include/Scene/SceneNode.h
-index b0fad20..6083df5 100644
+index b0fad20..3ad1f19 100644
 --- a/src/Scene/include/Scene/SceneNode.h
 +++ b/src/Scene/include/Scene/SceneNode.h
 @@ -39,8 +39,19 @@ public:
@@ -497,7 +868,7 @@ index b0fad20..6083df5 100644
  
      void CopyTrans(const SceneNode& node) {
          m_translate = node.m_translate;
-@@ -60,6 +71,20 @@ public:
+@@ -60,6 +71,43 @@ public:
  
      i32& ID() { return m_id; }
  
@@ -511,22 +882,51 @@ index b0fad20..6083df5 100644
 +        MarkTransDirty();
 +    }
 +
++    // Follow another node completely (own transform is identity). Used by the pass that
++    // draws the result of a layer's effects: it has to move together with the layer.
++    void SetTransProxy(SceneNode* p) {
++        if (p == nullptr || p == this) return;
++        m_translate = { 0.0f, 0.0f, 0.0f };
++        m_scale     = { 1.0f, 1.0f, 1.0f };
++        m_rotation  = { 0.0f, 0.0f, 0.0f };
++        m_proxy     = p;
++        SetTransParent(p);
++    }
++    // position of the layer this node belongs to
++    const auto& LayerTranslate() const { return m_proxy ? m_proxy->m_translate : m_translate; }
++
 +    // experimental SceneScript: hidden nodes are skipped when rendering
-+    bool Visible() const { return m_visible; }
++    bool Visible() const { return m_visible && m_effect_on; }
 +    void SetVisible(bool v) { m_visible = v; }
++
++    // Passes of a layer whose effects can be switched at runtime. "swapped": an odd number
++    // of the effects before this one is off, so its input and output buffers are exchanged.
++    void SetEffectState(bool on, bool swapped) {
++        m_effect_on = on;
++        m_swapped   = swapped;
++    }
++    bool        Swapped() const { return m_swapped; }
++    void        SetPingPong(const std::string& a, const std::string& b) { m_pingpong = { a, b }; }
++    const auto& PingPong() const { return m_pingpong; }
 +
  private:
      // mark self and all children
      void MarkTransDirty();
-@@ -68,6 +93,7 @@ private:
+@@ -68,6 +116,13 @@ private:
      std::string m_name;
  
      bool            m_dirty;
 +    bool            m_visible { true };
++    bool            m_effect_on { true };
++    bool            m_swapped { false };
++    SceneNode*      m_proxy { nullptr };
++
++    std::pair<std::string, std::string> m_pingpong; // set for switchable effects only
++
      Eigen::Matrix4d m_trans;
  
      Eigen::Vector3f m_translate { 0.0f, 0.0f, 0.0f };
-@@ -82,5 +108,6 @@ private:
+@@ -82,5 +137,6 @@ private:
      SceneNode* m_parent { nullptr };
  
      std::list<std::shared_ptr<SceneNode>> m_children;
@@ -534,7 +934,7 @@ index b0fad20..6083df5 100644
  };
  } // namespace wallpaper
 diff --git a/src/SceneWallpaper.cpp b/src/SceneWallpaper.cpp
-index e5bfbec..8bfbb48 100644
+index e5bfbec..6e0c13a 100644
 --- a/src/SceneWallpaper.cpp
 +++ b/src/SceneWallpaper.cpp
 @@ -7,6 +7,8 @@
@@ -651,7 +1051,7 @@ index e5bfbec..8bfbb48 100644
          frame_timer.FrameBegin();
          if (m_rg) {
              // LOG_INFO("frame info, fps: %.1f, frametime: %.1f", 1.0f, 1000.0f*m_scene->frameTime);
-@@ -181,6 +225,16 @@ private:
+@@ -181,6 +225,20 @@ private:
                  auto pos = m_mouse_pos.load();
                  m_scene->shaderValueUpdater->MouseInput(pos[0], pos[1]);
              }
@@ -665,10 +1065,14 @@ index e5bfbec..8bfbb48 100644
 +                }
 +            }
 +            if (m_script) UpdateTexts();
++            if (m_scene->zoomChanged) {
++                m_scene->zoomChanged = false;
++                m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
++            }
              m_scene->paritileSys->Emitt();
  
              m_render->drawFrame(*m_scene);
-@@ -197,6 +251,84 @@ private:
+@@ -197,6 +255,84 @@ private:
          }
          frame_timer.FrameEnd();
      }
@@ -753,7 +1157,7 @@ index e5bfbec..8bfbb48 100644
      MHANDLER_CMD(SET_FILLMODE) {
          int32_t value;
          if (msg->findInt32("value", &value)) {
-@@ -207,13 +339,21 @@ private:
+@@ -207,13 +343,21 @@ private:
          }
      }
      MHANDLER_CMD(SET_SCENE) {
@@ -775,7 +1179,7 @@ index e5bfbec..8bfbb48 100644
          }
      }
      MHANDLER_CMD(SET_SPEED) { msg->findFloat("value", &m_speed); }
-@@ -235,6 +375,10 @@ private:
+@@ -235,6 +379,10 @@ private:
      std::shared_ptr<Scene> m_scene { nullptr };
      float                  m_speed { 1.0f };
  
@@ -786,7 +1190,7 @@ index e5bfbec..8bfbb48 100644
      std::unique_ptr<vulkan::VulkanRender> m_render;
      std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
  
-@@ -246,7 +390,15 @@ private:
+@@ -246,7 +394,15 @@ private:
  
  SceneWallpaper::SceneWallpaper(): m_main_handler(std::make_shared<MainHandler>()) {}
  
@@ -802,7 +1206,7 @@ index e5bfbec..8bfbb48 100644
      /*
      if(m_offscreen) {
          // no wait
-@@ -353,6 +505,20 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
+@@ -353,6 +509,20 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
              std::shared_ptr<FirstFrameCallback> cb;
              msg->findObject("value", &cb);
              m_first_frame_callback = *cb;
@@ -823,7 +1227,7 @@ index e5bfbec..8bfbb48 100644
          } else if (property == PROPERTY_SPEED) {
              float speed { 1.0f };
              if (msg->findFloat("value", &speed)) {
-@@ -383,8 +549,30 @@ MHANDLER_CMD_IMPL(MainHandler, FIRST_FRAME) {
+@@ -383,8 +553,30 @@ MHANDLER_CMD_IMPL(MainHandler, FIRST_FRAME) {
      if (m_first_frame_callback) m_first_frame_callback();
  }
  
@@ -854,7 +1258,16 @@ index e5bfbec..8bfbb48 100644
  
      LOG_INFO("loading scene: %s", m_source.c_str());
  
-@@ -445,11 +633,54 @@ void MainHandler::loadScene() {
+@@ -398,7 +590,7 @@ void MainHandler::loadScene() {
+     std::shared_ptr<Scene> scene { nullptr };
+ 
+     // mount assets dir
+-    std::unique_ptr<fs::VFS> pVfs = std::make_unique<fs::VFS>();
++    std::shared_ptr<fs::VFS> pVfs = std::make_shared<fs::VFS>();
+     auto&                    vfs  = *pVfs;
+     if (! vfs.IsMounted("assets")) {
+         bool sus = vfs.Mount("/assets", fs::CreatePhysicalFs(m_assets), "assets");
+@@ -445,11 +637,54 @@ void MainHandler::loadScene() {
              LOG_ERROR("Not supported scene type");
              return;
          }
@@ -910,7 +1323,15 @@ index e5bfbec..8bfbb48 100644
          auto msg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_SCENE);
          msg->setObject("scene", scene);
          msg->post();
-@@ -466,7 +697,11 @@ void MainHandler::sendCmdLoadScene() {
+@@ -462,11 +697,18 @@ void MainHandler::loadScene() {
+     }
+ }
+ void MainHandler::sendCmdLoadScene() {
+-    auto msg = CreateMsgWithCmd(shared_from_this(), MainHandler::CMD::CMD_LOAD_SCENE);
++    // called from the render thread too, see sendFirstFrameOk
++    auto self = weak_from_this().lock();
++    if (! self) return;
++    auto msg = CreateMsgWithCmd(self, MainHandler::CMD::CMD_LOAD_SCENE);
      msg->post();
  }
  void MainHandler::sendFirstFrameOk() {
@@ -923,7 +1344,7 @@ index e5bfbec..8bfbb48 100644
      msg->post();
  }
  
-@@ -498,4 +733,6 @@ MainHandler::MainHandler()
+@@ -498,4 +740,6 @@ MainHandler::MainHandler()
      : m_sound_manager(std::make_unique<audio::SoundManager>()),
        m_main_loop(std::make_shared<looper::Looper>()),
        m_render_loop(std::make_shared<looper::Looper>()),
@@ -966,10 +1387,10 @@ index 58f8df7..55cb103 100644
  
 diff --git a/src/Script/ScenePrelude.js b/src/Script/ScenePrelude.js
 new file mode 100644
-index 0000000..7974c2b
+index 0000000..dd8bab5
 --- /dev/null
 +++ b/src/Script/ScenePrelude.js
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,684 @@
 +// Experimental SceneScript compatibility prelude.
 +// Evaluated once per scene; returns the runtime object used from C++.
 +(function () {
@@ -1179,8 +1600,10 @@ index 0000000..7974c2b
 +                const n = (v !== null && typeof v === 'object') ? new Ctor(v) : new Ctor(v);
 +                const r = this.__r[name];
 +                const keys = ['x', 'y', 'z'];
-+                for (let i = 0; i < r.length; i++) r[i] = num(n[keys[i]], r[i]);
-+                this.__r.dirty = true;
++                for (let i = 0; i < r.length; i++) {
++                    const c = num(n[keys[i]], r[i]);
++                    if (c !== r[i]) { r[i] = c; this.__r.dirty = true; }
++                }
 +            },
 +        });
 +    }
@@ -1191,12 +1614,37 @@ index 0000000..7974c2b
 +    vecProp('size', Vec2);
 +    Object.defineProperty(Layer.prototype, 'alpha', {
 +        get: function () { return this.__r.alpha; },
-+        set: function (v) { this.__r.alpha = num(Number(v), this.__r.alpha); this.__r.dirty = true; },
++        set: function (v) {
++            const c = num(Number(v), this.__r.alpha);
++            if (c !== this.__r.alpha) { this.__r.alpha = c; this.__r.dirty = true; }
++        },
 +    });
 +    Object.defineProperty(Layer.prototype, 'visible', {
 +        get: function () { return this.__r.visible; },
-+        set: function (v) { this.__r.visible = !!v; this.__r.dirty = true; },
++        set: function (v) {
++            v = !!v;
++            if (v !== this.__r.visible) { this.__r.visible = v; visibilityChanged = true; }
++        },
 +    });
++    Object.defineProperty(Layer.prototype, 'volume', {
++        get: function () { return this.__r.volume; },
++        set: function (v) {
++            const c = num(Number(v), this.__r.volume);
++            if (c !== this.__r.volume) { this.__r.volume = c; this.__r.soundDirty = true; }
++        },
++    });
++    // a layer is shown when it and every group around it are visible
++    let visibilityChanged = true;
++    function updateVisibility() {
++        visibilityChanged = false;
++        for (let i = 0; i < layers.length; i++) {
++            const r = layers[i].__r;
++            let shown = true;
++            for (let l = layers[i], n = 0; l && n < 64; l = byId[l.__r.parentId], n++)
++                if (!l.__r.visible) { shown = false; break; }
++            if (shown !== r.shown) { r.shown = shown; r.dirty = true; }
++        }
++    }
 +    Object.defineProperty(Layer.prototype, 'text', {
 +        get: function () { return this.__r.text; },
 +        set: function (v) { const s = String(v); if (s !== this.__r.text) { this.__r.text = s; this.__r.textDirty = true; } },
@@ -1214,13 +1662,30 @@ index 0000000..7974c2b
 +    Layer.prototype.getAnimationLayer = function () { return stub; };
 +    Layer.prototype.getAnimationLayerCount = function () { return 0; };
 +    Layer.prototype.getVideoTexture = function () { return stub; };
-+    Layer.prototype.getEffect = function () { return stub; };
-+    Layer.prototype.getEffectCount = function () { return 0; };
++    // only effects whose visibility is scripted can be reached
++    Layer.prototype.getEffect = function (key) {
++        const e = this.__r.effects;
++        for (let i = 0; i < e.length; i++) if (e[i].name === key) return e[i];
++        return (typeof key === 'number' && e[key]) || stub;
++    };
++    Layer.prototype.getEffectCount = function () { return this.__r.effects.length; };
 +    Layer.prototype.getMaterial = function () { return stub; };
-+    Layer.prototype.play = function () { };
-+    Layer.prototype.pause = function () { };
-+    Layer.prototype.stop = function () { };
-+    Layer.prototype.isPlaying = function () { return true; };
++    const SOUND_PLAY = 1, SOUND_STOP = 2, SOUND_PAUSE = 3;
++    function soundOp(op) {
++        return function () {
++            const r = this.__r;
++            if (r.kind !== 'sound') return;
++            // stop() then play() in one frame starts from the beginning
++            if (op === SOUND_STOP) r.soundRestart = true;
++            r.playing = op === SOUND_PLAY;
++            r.soundOp = op;
++            r.soundDirty = true;
++        };
++    }
++    Layer.prototype.play = soundOp(SOUND_PLAY);
++    Layer.prototype.pause = soundOp(SOUND_PAUSE);
++    Layer.prototype.stop = soundOp(SOUND_STOP);
++    Layer.prototype.isPlaying = function () { return this.__r.kind === 'sound' ? this.__r.playing : true; };
 +    Layer.prototype.getTransformMatrix = function () {
 +        const r = this.__r;
 +        const m = Mat4.createFromAxisAngle(new Vec3(0, 0, 1), r.angles[2]);
@@ -1234,7 +1699,7 @@ index 0000000..7974c2b
 +    Layer.prototype.setBoneTransform = function () { };
 +    Layer.prototype.applyBonePhysicsImpulse = function () { };
 +    Layer.prototype.emitParticles = function () { };
-+    Layer.prototype.addEndedCallback = function () { };
++    Layer.prototype.addEndedCallback = function (fn) { if (typeof fn === 'function') this.__r.ended.push(fn); };
 +    Layer.prototype.setFrame = function () { };
 +    Layer.prototype.getFrame = function () { return 0; };
 +    Layer.prototype.setCurrentTime = function () { };
@@ -1242,9 +1707,11 @@ index 0000000..7974c2b
 +    Layer.prototype.getBounds = function () {
 +        const r = this.__r;
 +        const hw = Math.abs(r.size[0] * r.scale[0]) / 2, hh = Math.abs(r.size[1] * r.scale[1]) / 2;
-+        return { min: new Vec2(r.origin[0] - hw, r.origin[1] - hh), max: new Vec2(r.origin[0] + hw, r.origin[1] + hh) };
++        const x = r.origin[0] + r.anchor[0] * r.scale[0], y = r.origin[1] + r.anchor[1] * r.scale[1];
++        return { min: new Vec2(x - hw, y - hh), max: new Vec2(x + hw, y + hh) };
 +    };
 +
++    const camera = { zoom: 1, dirty: false };
 +    const sceneObj = {
 +        getLayer: function (key) {
 +            if (typeof key === 'number') return byId[key] || layers[key] || null;
@@ -1258,8 +1725,11 @@ index 0000000..7974c2b
 +            const i = l && l.__r ? l.__r.init : null;
 +            return i ? { origin: new Vec3(i.origin), scale: new Vec3(i.scale), angles: new Vec3(i.angles), alpha: i.alpha, visible: i.visible } : null;
 +        },
-+        getCameraTransforms: function () { return { eye: new Vec3(0, 0, 1), center: new Vec3(0, 0, 0), up: new Vec3(0, 1, 0) }; },
-+        setCameraTransforms: function () { },
++        getCameraTransforms: function () { return { eye: new Vec3(0, 0, 1), center: new Vec3(0, 0, 0), up: new Vec3(0, 1, 0), zoom: camera.zoom }; },
++        setCameraTransforms: function (t) { // only the zoom is supported
++            const z = t ? num(t.zoom, camera.zoom) : camera.zoom;
++            if (z !== camera.zoom && z > 0.01) { camera.zoom = z; camera.dirty = true; }
++        },
 +        createLayer: function () { return null; },
 +        destroyLayer: function () { },
 +        sortLayer: function () { },
@@ -1275,8 +1745,12 @@ index 0000000..7974c2b
 +    function addTimer(fn, ms, repeat) {
 +        const id = timerSeq++;
 +        timers[id] = { fn: fn, ms: Math.max(0, num(ms, 0)), due: nowMs + Math.max(0, num(ms, 0)), repeat: repeat };
-+        return id;
++        // Wallpaper Engine returns a function that cancels the timer
++        const cancel = function () { delete timers[id]; };
++        cancel.timer = id;
++        return cancel;
 +    }
++    function clearTimer(t) { delete timers[typeof t === 'function' ? t.timer : t]; }
 +    const engine = {
 +        frametime: 0,
 +        runtime: 0,
@@ -1297,8 +1771,8 @@ index 0000000..7974c2b
 +        isLandscape: function () { return true; },
 +        setTimeout: function (fn, ms) { return addTimer(fn, ms, false); },
 +        setInterval: function (fn, ms) { return addTimer(fn, ms, true); },
-+        clearTimeout: function (id) { delete timers[id]; },
-+        clearInterval: function (id) { delete timers[id]; },
++        clearTimeout: clearTimer,
++        clearInterval: clearTimer,
 +        registerAudioBuffers: function (res) {
 +            const n = num(res, 16);
 +            return { left: new Float32Array(n), right: new Float32Array(n), average: new Float32Array(n), resolution: n };
@@ -1354,11 +1828,52 @@ index 0000000..7974c2b
 +    const scripts = [];
 +    const VEC_PROPS = { origin: Vec3, scale: Vec3, angles: Vec3, color: Vec3 };
 +
++    // values inside a layer: effect settings, effect visibility, particle overrides
++    const slots = [];
++    function slotGet(sl) {
++        const v = sl.v;
++        if (sl.isBool) return v[0] > 0.5;
++        switch (v.length) {
++        case 1: return v[0];
++        case 2: return new Vec2(v[0], v[1]);
++        case 3: return new Vec3(v[0], v[1], v[2]);
++        default: return new Vec4(v[0], v[1], v[2], v[3]);
++        }
++    }
++    function slotSet(sl, value) {
++        if (value === undefined || value === null) return;
++        const keys = ['x', 'y', 'z', 'w'];
++        const isObj = typeof value === 'object';
++        const src = !isObj && typeof value === 'string' && sl.v.length > 1 ? new Vec4(value) : value;
++        for (let i = 0; i < sl.v.length; i++) {
++            let c;
++            if (sl.isBool) c = value ? 1 : 0;
++            else if (src !== null && typeof src === 'object') c = sl.v.length > 1 ? src[keys[i]] : NaN;
++            else c = Number(src);
++            if (typeof c === 'number' && isFinite(c) && c !== sl.v[i]) { sl.v[i] = c; sl.dirty = true; }
++        }
++    }
++    // what a script inside an effect sees as "thisObject"
++    function slotObject(sl) {
++        const o = {
++            name: sl.effectName,
++            getAnimation: function () { return stub; },
++            getMaterial: function () { return stub; },
++        };
++        if (sl.kind === 'effect')
++            Object.defineProperty(o, 'visible', {
++                get: function () { return slotGet(sl); },
++                set: function (v) { slotSet(sl, !!v); },
++            });
++        return o;
++    }
++
 +    function getProp(layer, prop) {
 +        if (VEC_PROPS[prop]) return layer[prop];
 +        if (prop === 'alpha') return layer.alpha;
 +        if (prop === 'visible') return layer.visible;
 +        if (prop === 'text') return layer.text;
++        if (prop === 'volume') return layer.volume;
 +        return layer.__r.extra[prop];
 +    }
 +    function setProp(layer, prop, v) {
@@ -1367,8 +1882,12 @@ index 0000000..7974c2b
 +        if (prop === 'alpha') { layer.alpha = v; return; }
 +        if (prop === 'visible') { layer.visible = v; return; }
 +        if (prop === 'text') { layer.text = v; return; }
++        if (prop === 'volume') { layer.volume = v; return; }
 +        layer.__r.extra[prop] = v;
 +    }
++
++    function readValue(s) { return s.slot ? slotGet(s.slot) : getProp(s.layer, s.prop); }
++    function writeValue(s, v) { if (s.slot) slotSet(s.slot, v); else setProp(s.layer, s.prop, v); }
 +
 +    function fail(s, where, e) {
 +        s.dead = true;
@@ -1390,7 +1909,8 @@ index 0000000..7974c2b
 +    }
 +
 +    const runtime = {
-+        setup: function (list, orthoW, orthoH, userPropsJson) {
++        setup: function (list, orthoW, orthoH, userPropsJson, zoom) {
++            camera.zoom = zoom;
 +            try {
 +                const up = userPropsJson ? JSON.parse(userPropsJson) : {};
 +                Object.keys(up).forEach(function (k) {
@@ -1404,8 +1924,12 @@ index 0000000..7974c2b
 +            engine.canvasSize = new Vec2(orthoW, orthoH);
 +            engine.screenResolution = new Vec2(orthoW, orthoH);
 +            list.forEach(function (rec, i) {
++                if (rec.kind === 'scene') return; // general settings, the last entry
 +                rec.idx = i;
-+                rec.dirty = !rec.visible; // hidden-at-start layers must be hidden now
++                rec.dirty = false;
++                rec.shown = true; // hidden-at-start layers get hidden on the first frame
++                rec.effects = [];
++                rec.ended = [];
 +                rec.extra = {};
 +                rec.init = { origin: rec.origin.slice(), scale: rec.scale.slice(), angles: rec.angles.slice(), alpha: rec.alpha, visible: rec.visible };
 +                const l = new Layer(rec);
@@ -1414,11 +1938,22 @@ index 0000000..7974c2b
 +                if (rec.id >= 0) byId[rec.id] = l;
 +            });
 +        },
-+        addScript: function (layerIdx, prop, factory, userJson) {
-+            const layer = layers[layerIdx];
-+            const s = { layer: layer, prop: prop, exp: null, inited: false, dead: false, strikes: 0, name: (layer.name || ('#' + layer.id)) + '.' + prop };
++        // kind: 'effect' (visibility), 'uniform', 'particle' or 'general'
++        addSlot: function (kind, name, effectName, values, isBool) {
++            slots.push({ kind: kind, name: name, effectName: effectName, v: values, isBool: isBool, dirty: false });
++        },
++        addScript: function (layerIdx, prop, factory, userJson, slotIdx) {
++            const layer = layers[layerIdx] || null;
++            const slot = slotIdx >= 0 ? slots[slotIdx] : null;
++            const s = { layer: layer, prop: prop, slot: slot, exp: null, inited: false, dead: false, strikes: 0 };
++            s.name = (layer ? (layer.name || ('#' + layer.id)) : 'scene') + (slot && slot.effectName ? '/' + slot.effectName : '') + '.' + prop;
++            let object = layer || sceneObj;
++            if (slot && layer) {
++                object = slotObject(slot);
++                if (slot.kind === 'effect') layer.__r.effects.push(object);
++            }
 +            try {
-+                s.exp = factory(layer, layer, sceneObj, engine, input, shared, localStorage, consoleObj,
++                s.exp = factory(layer, object, sceneObj, engine, input, shared, localStorage, consoleObj,
 +                    makeCreateScriptProperties(userJson), WEMath, WEVector, WEColor, Vec2, Vec3, Vec4, Mat4, MediaPlaybackEvent) || {};
 +            } catch (e) {
 +                fail(s, 'load', e);
@@ -1426,12 +1961,22 @@ index 0000000..7974c2b
 +            scripts.push(s);
 +            return !s.dead;
 +        },
-+        frame: function (ft, rt, mx, my, inside) {
++        frame: function (ft, rt, mx, my, inside, timeOfDay, ended) {
 +            engine.frametime = ft;
 +            engine.runtime = rt;
 +            const d = new Date();
 +            engine.timeOfDay = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
++            if (timeOfDay >= 0) engine.timeOfDay = timeOfDay;
 +            nowMs = rt * 1000;
++
++            // sounds that played to the end
++            if (ended) ended.forEach(function (i) {
++                const r = layers[i].__r;
++                r.playing = false;
++                r.ended.forEach(function (fn) {
++                    try { fn(); } catch (e) { log('error', ['ended callback: ' + (e && e.message ? e.message : e)]); }
++                });
++            });
 +
 +            const cw = engine.canvasSize.x, ch = engine.canvasSize.y;
 +            const wx = mx * cw, wy = (1 - my) * ch;
@@ -1447,18 +1992,26 @@ index 0000000..7974c2b
 +            });
 +
 +            // init (first frame)
++            let first = false;
 +            scripts.forEach(function (s) {
 +                if (s.inited || s.dead) return;
 +                s.inited = true;
-+                setProp(s.layer, s.prop, call(s, 'init', getProp(s.layer, s.prop)));
++                first = true;
++                writeValue(s, call(s, 'init', readValue(s)));
 +                if (s.exp && typeof s.exp.applyUserProperties === 'function')
 +                    call(s, 'applyUserProperties', Object.assign({}, engine.userProperties));
++            });
++
++            // There is no link to a media player: tell the scripts that nothing is playing, so
++            // "now playing" widgets hide like they do in Wallpaper Engine.
++            if (first) scripts.forEach(function (s) {
++                call(s, 'mediaPlaybackChanged', { state: MediaPlaybackEvent.PLAYBACK_STOPPED });
 +            });
 +
 +            // cursor enter / leave / move per layer
 +            if (inside) {
 +                scripts.forEach(function (s) {
-+                    if (s.dead || !s.exp) return;
++                    if (s.dead || !s.exp || !s.layer) return;
 +                    const e = s.exp;
 +                    if (!e.cursorEnter && !e.cursorLeave && !e.cursorMove) return;
 +                    const b = s.layer.getBounds();
@@ -1474,17 +2027,18 @@ index 0000000..7974c2b
 +            for (let i = 0; i < scripts.length; i++) {
 +                const s = scripts[i];
 +                if (s.dead || !s.exp || typeof s.exp.update !== 'function') continue;
-+                setProp(s.layer, s.prop, call(s, 'update', getProp(s.layer, s.prop)));
++                writeValue(s, call(s, 'update', readValue(s)));
 +            }
 +
 +            // collect changes
++            if (visibilityChanged) updateVisibility();
 +            const out = [];
 +            for (let i = 0; i < layers.length; i++) {
 +                const r = layers[i].__r;
 +                if (!r.dirty) continue;
 +                r.dirty = false;
 +                out.push(i, r.origin[0], r.origin[1], r.origin[2], r.scale[0], r.scale[1], r.scale[2],
-+                    r.angles[0], r.angles[1], r.angles[2], r.color[0], r.color[1], r.color[2], r.alpha, r.visible ? 1 : 0);
++                    r.angles[0], r.angles[1], r.angles[2], r.color[0], r.color[1], r.color[2], r.alpha, r.shown ? 1 : 0);
 +            }
 +            const texts = [];
 +            for (let i = 0; i < layers.length; i++) {
@@ -1493,8 +2047,25 @@ index 0000000..7974c2b
 +                r.textDirty = false;
 +                texts.push(r.id, r.text);
 +            }
-+            const l = logs.splice(0, logs.length);
-+            return { changes: out, logs: l, texts: texts };
++            const values = []; // slot, count, numbers...
++            for (let i = 0; i < slots.length; i++) {
++                if (!slots[i].dirty) continue;
++                slots[i].dirty = false;
++                values.push(i, slots[i].v.length);
++                for (let k = 0; k < slots[i].v.length; k++) values.push(slots[i].v[k]);
++            }
++            const sounds = []; // layer, operation, restart, volume
++            for (let i = 0; i < layers.length; i++) {
++                const r = layers[i].__r;
++                if (!r.soundDirty) continue;
++                sounds.push(i, r.soundOp || 0, r.soundRestart ? 1 : 0, r.volume);
++                r.soundDirty = false;
++                r.soundOp = 0;
++                r.soundRestart = false;
++            }
++            const res = { changes: out, logs: logs.splice(0, logs.length), texts: texts, values: values, sounds: sounds };
++            if (camera.dirty) { camera.dirty = false; res.zoom = camera.zoom; }
++            return res;
 +        },
 +        stats: function () {
 +            let alive = 0;
@@ -1506,14 +2077,15 @@ index 0000000..7974c2b
 +})()
 diff --git a/src/Script/SceneScriptRuntime.cpp b/src/Script/SceneScriptRuntime.cpp
 new file mode 100644
-index 0000000..159db6e
+index 0000000..1c947ed
 --- /dev/null
 +++ b/src/Script/SceneScriptRuntime.cpp
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,399 @@
 +#include "SceneScriptRuntime.hpp"
 +
 +#include "Scene/Scene.h"
 +#include "Interface/IShaderValueUpdater.h"
++#include "Audio/SoundControl.h"
 +#include "Utils/Logging.h"
 +
 +#include <QJSEngine>
@@ -1527,6 +2099,8 @@ index 0000000..159db6e
 +#include <condition_variable>
 +#include <mutex>
 +#include <thread>
++#include <algorithm>
++#include <unordered_map>
 +
 +using namespace wallpaper;
 +
@@ -1563,6 +2137,7 @@ index 0000000..159db6e
 +    static const char* exports[] = { "init",        "update",      "applyUserProperties",
 +                                     "cursorEnter", "cursorLeave", "cursorMove",
 +                                     "cursorDown",  "cursorUp",    "cursorClick",
++                                     "mediaPlaybackChanged",
 +                                     "destroy" };
 +    QString ret = "return {";
 +    for (const char* e : exports) {
@@ -1630,25 +2205,51 @@ index 0000000..159db6e
 +            r.setProperty("angles", ToArray(*m_engine, l.angles.data(), 3, kRad2Deg));
 +            r.setProperty("color", ToArray(*m_engine, l.color.data(), 3));
 +            r.setProperty("size", ToArray(*m_engine, l.size.data(), 2));
++            r.setProperty("anchor", ToArray(*m_engine, l.anchor.data(), 2));
 +            r.setProperty("alpha", l.alpha);
 +            r.setProperty("visible", l.visible);
 +            r.setProperty("text", QString::fromStdString(l.text));
++            r.setProperty("volume", l.volume);
++            r.setProperty("playing", l.sound && l.sound->playing.load());
++            m_has_sounds = m_has_sounds || l.sound != nullptr;
 +            list.setProperty((quint32)i, r);
 +        }
-+        float w = m_scene.activeCamera ? (float)m_scene.activeCamera->Width() : (float)m_scene.ortho[0];
-+        float h = m_scene.activeCamera ? (float)m_scene.activeCamera->Height() : (float)m_scene.ortho[1];
 +        m_runtime.property("setup").callWithInstance(
-+            m_runtime, { list, w, h, QString::fromStdString(m_scene.userPropertiesJson) });
++            m_runtime,
++            { list,
++              m_scene.ortho[0],
++              m_scene.ortho[1],
++              QString::fromStdString(m_scene.userPropertiesJson),
++              m_scene.zoom });
++
++        QJSValue addSlot = m_runtime.property("addSlot");
++        for (const auto& s : m_scene.scriptSlots) {
++            using K          = SceneScriptSlot::Kind;
++            const char* kind = s.kind == K::EffectVisible ? "effect"
++                               : s.kind == K::Uniform     ? "uniform"
++                               : s.kind == K::Particle    ? "particle"
++                                                          : "general";
++            addSlot.callWithInstance(m_runtime,
++                                     { QString(kind),
++                                       QString::fromStdString(s.name),
++                                       QString::fromStdString(s.effectName),
++                                       ToArray(*m_engine, s.value.data(), (int)s.value.size()),
++                                       s.isBool });
++        }
 +
 +        QJSValue addScript = m_runtime.property("addScript");
 +        int      ok = 0, total = 0;
++        // many layers share the same script: compile it once
++        std::unordered_map<std::string, QJSValue> compiled;
 +        for (usize i = 0; i < layers.size(); i++) {
 +            for (const auto& b : layers[i].bindings) {
 +                total++;
-+                QJSValue factory = m_engine->evaluate(
-+                    WrapModule(b.source),
-+                    QString("%1.%2.js").arg(QString::fromStdString(layers[i].name),
-+                                            QString::fromStdString(b.property)));
++                QJSValue& factory = compiled[b.source];
++                if (factory.isUndefined())
++                    factory = m_engine->evaluate(
++                        WrapModule(b.source),
++                        QString("%1.%2.js").arg(QString::fromStdString(layers[i].name),
++                                                QString::fromStdString(b.property)));
 +                if (factory.isError() || ! factory.isCallable()) {
 +                    LOG_ERROR("scenescript: '%s.%s' does not compile: %s",
 +                              layers[i].name.c_str(),
@@ -1661,7 +2262,8 @@ index 0000000..159db6e
 +                    { (int)i,
 +                      QString::fromStdString(b.property),
 +                      factory,
-+                      QString::fromStdString(b.scriptProperties) });
++                      QString::fromStdString(b.scriptProperties),
++                      b.slot });
 +                if (r.toBool()) ok++;
 +            }
 +        }
@@ -1674,10 +2276,32 @@ index 0000000..159db6e
 +        if (m_dead) return;
 +        bool inside = mouse[0] >= 0.0f && mouse[0] <= 1.0f && mouse[1] >= 0.0f && mouse[1] <= 1.0f;
 +
++        // debugging aid: WE_TIME_OF_DAY=21.5 shows the wallpaper as it looks at half past nine
++        static const double time_of_day = []() {
++            bool   ok = false;
++            double h  = qEnvironmentVariable("WE_TIME_OF_DAY").toDouble(&ok);
++            return ok ? std::fmod(h, 24.0) / 24.0 : -1.0;
++        }();
++        QJSValue ended; // undefined unless a sound finished
++        if (m_has_sounds) {
++            quint32 n = 0;
++            for (usize i = 0; i < m_scene.scriptLayers.size(); i++) {
++                const auto& snd = m_scene.scriptLayers[i].sound;
++                if (! snd || ! snd->ended.exchange(false)) continue;
++                if (n == 0) ended = m_engine->newArray();
++                ended.setProperty(n++, (int)i);
++            }
++        }
++
 +        m_call_start.store(NowMs());
-+        QJSValue res = m_frame.callWithInstance(
-+            m_runtime,
-+            { frametime, runtime, (double)mouse[0], (double)mouse[1], inside });
++        QJSValue res = m_frame.callWithInstance(m_runtime,
++                                                { frametime,
++                                                  runtime,
++                                                  (double)mouse[0],
++                                                  (double)mouse[1],
++                                                  inside,
++                                                  time_of_day,
++                                                  ended });
 +        m_call_start.store(0);
 +
 +        if (m_interrupted.load()) {
@@ -1696,7 +2320,15 @@ index 0000000..159db6e
 +        }
 +        DrainLogs(res.property("logs"));
 +        static const bool no_apply = qEnvironmentVariableIsSet("WE_SCRIPTS_NOAPPLY");
-+        if (! no_apply) Apply(res.property("changes"));
++        if (! no_apply) {
++            Apply(res.property("changes"));
++            ApplyValues(res.property("values"));
++            ApplySounds(res.property("sounds"));
++            if (const QJSValue z = res.property("zoom"); z.isNumber() && z.toNumber() > 0.01) {
++                m_scene.zoomChanged = m_scene.zoomChanged || m_scene.zoom != z.toNumber();
++                m_scene.zoom        = z.toNumber();
++            }
++        }
 +        const QJSValue texts = res.property("texts");
 +        if (texts.isArray()) {
 +            const int n = texts.property("length").toInt();
@@ -1770,6 +2402,42 @@ index 0000000..159db6e
 +        }
 +    }
 +
++    // [slot, count, numbers..., slot, count, numbers..., ...]
++    void ApplyValues(const QJSValue& values) {
++        if (! values.isArray()) return;
++        const quint32 n = values.property("length").toUInt();
++        for (quint32 i = 0; i + 1 < n;) {
++            const quint32 idx   = values.property(i).toUInt();
++            const quint32 count = values.property(i + 1).toUInt();
++            i += 2;
++            if (idx < m_scene.scriptSlots.size()) {
++                auto& slot = m_scene.scriptSlots[idx];
++                for (quint32 k = 0; k < count && k < slot.value.size(); k++)
++                    slot.value[k] = (float)values.property(i + k).toNumber();
++                slot.Apply(m_scene);
++            }
++            i += count;
++        }
++    }
++
++    // [layer, operation (0 none, 1 play, 2 stop, 3 pause), restart, volume, ...]
++    void ApplySounds(const QJSValue& sounds) {
++        if (! sounds.isArray()) return;
++        const quint32 n = sounds.property("length").toUInt();
++        for (quint32 i = 0; i + 3 < n; i += 4) {
++            const quint32 idx = sounds.property(i).toUInt();
++            if (idx >= m_scene.scriptLayers.size() || ! m_scene.scriptLayers[idx].sound) continue;
++            auto&     ctl = *m_scene.scriptLayers[idx].sound;
++            const int op  = sounds.property(i + 1).toInt();
++            if (sounds.property(i + 2).toInt() != 0) ctl.restart.store(true);
++            if (op != 0 && ctl.playing.exchange(op == 1) != (op == 1))
++                LOG_INFO("scenescript: sound '%s' %s",
++                         m_scene.scriptLayers[idx].name.c_str(),
++                         op == 1 ? "started" : (op == 2 ? "stopped" : "paused"));
++            ctl.volume.store((float)std::clamp(sounds.property(i + 3).toNumber(), 0.0, 1.0));
++        }
++    }
++
 +    void WatchdogLoop() {
 +        std::unique_lock lk(m_mtx);
 +        while (! m_quit) {
@@ -1789,6 +2457,7 @@ index 0000000..159db6e
 +    bool                       m_dead { false };
 +    int                        m_errors { 0 };
 +    int                        m_logged { 0 };
++    bool                       m_has_sounds { false };
 +    std::vector<std::pair<int, std::string>> m_text_changes;
 +
 +    std::thread             m_watchdog;
@@ -1846,10 +2515,10 @@ index 0000000..906419a
 +} // namespace wallpaper
 diff --git a/src/Text/TextLayers.cpp b/src/Text/TextLayers.cpp
 new file mode 100644
-index 0000000..eccb232
+index 0000000..79dc5c0
 --- /dev/null
 +++ b/src/Text/TextLayers.cpp
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,374 @@
 +#include "TextLayers.hpp"
 +
 +#include "Fs/Fs.h"
@@ -1884,6 +2553,26 @@ index 0000000..eccb232
 +{
 +// Wallpaper Engine lays text out at 192 dpi: pixel size = point size * 192 / 72
 +constexpr float kPointToPixel = 192.0f / 72.0f;
++// room for scripted texts that get longer than the one in the editor
++constexpr float kExtraChars = 14.0f;
++
++bool HasScript(const nlohmann::json& obj, const char* key) {
++    return obj.contains(key) && obj.at(key).is_object() && obj.at(key).contains("script");
++}
++
++// an effect with its own texture (a mask) is fitted to the saved size of the layer
++bool HasMaskedEffect(const nlohmann::json& obj) {
++    if (! obj.contains("effects") || ! obj.at("effects").is_array()) return false;
++    for (const auto& eff : obj.at("effects")) {
++        if (! eff.is_object() || ! eff.contains("passes") || ! eff.at("passes").is_array()) continue;
++        for (const auto& pass : eff.at("passes")) {
++            if (! pass.is_object() || ! pass.contains("textures")) continue;
++            for (const auto& tex : pass.at("textures"))
++                if (tex.is_string() && ! tex.get<std::string>().empty()) return true;
++        }
++    }
++    return false;
++}
 +
 +// ------------------------------------------------------------------ in-memory fs
 +class MemFs final : public fs::Fs {
@@ -2117,6 +2806,15 @@ index 0000000..eccb232
 +                size[0] = (float)br.width() + 2 * t.padding;
 +                size[1] = (float)br.height() + 2 * t.padding;
 +            }
++            // The saved size fits the text the author saw in the editor. A script writes
++            // something else ("SUN" -> "THURSDAY"), so leave room for a longer line.
++            if (HasScript(obj, "text") && ! t.wrap && ! BoolOf(obj, "opaquebackground", false) &&
++                ! HasMaskedEffect(obj)) {
++                obj["contentsize"] = std::to_string(size[0]) + " " + std::to_string(size[1]);
++                QFont f(QString::fromStdString(t.fontFamily));
++                f.setPixelSize(std::max(1, (int)std::lround(t.pixelSize)));
++                size[0] += (float)QFontMetricsF(f).averageCharWidth() * kExtraChars;
++            }
 +            t.width  = std::clamp((int)std::ceil(size[0]), 1, 8192);
 +            t.height = std::clamp((int)std::ceil(size[1]), 1, 8192);
 +
@@ -2142,6 +2840,10 @@ index 0000000..eccb232
 +            // the object becomes an image of the text box
 +            obj["image"] = "models/" + t.texName + ".json";
 +            obj["size"]  = std::to_string(t.width) + " " + std::to_string(t.height);
++            // the origin of a text is the edge it is aligned to
++            obj["alignment"] = std::string(t.valign == 0 ? "top" : (t.valign == 2 ? "bottom" : "")) +
++                               (t.halign == 0 ? "left" : (t.halign == 2 ? "right" : ""));
++            if (t.halign == 1 && t.valign == 1) obj["alignment"] = "center";
 +            if (t.opaqueBackground) obj["color"] = "1 1 1";
 +            specs[t.id] = std::move(t);
 +            made++;
@@ -2778,7 +3480,7 @@ index a4814a2..dbac4cc 100644
      std::optional<ImageParameters> Query(std::string_view key, TextureKey content_hash,
                                           bool persist = false);
 diff --git a/src/VulkanRender/CustomShaderPass.cpp b/src/VulkanRender/CustomShaderPass.cpp
-index 9b6acf1..a67fac2 100644
+index 9b6acf1..19f86c2 100644
 --- a/src/VulkanRender/CustomShaderPass.cpp
 +++ b/src/VulkanRender/CustomShaderPass.cpp
 @@ -9,6 +9,7 @@
@@ -2856,7 +3558,39 @@ index 9b6acf1..a67fac2 100644
              }
          }
          m_desc.vk_textures[i] = img_slots;
-@@ -168,11 +208,25 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+@@ -136,6 +176,31 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+             return;
+     }
+ 
++    // the buffers of switchable effects never change their image (allowReuse is off)
++    const auto& pingpong = m_desc.node->PingPong();
++    if (! pingpong.first.empty()) {
++        auto other = [&](const std::string& name) -> std::optional<ImageParameters> {
++            const std::string* o = name == pingpong.first    ? &pingpong.second
++                                   : name == pingpong.second ? &pingpong.first
++                                                             : nullptr;
++            if (o == nullptr || scene.renderTargets.count(*o) == 0) return std::nullopt;
++            auto& rt = scene.renderTargets.at(*o);
++            return device.tex_cache().Query(*o, ToTexKey(rt), ! rt.allowReuse);
++        };
++        m_desc.vk_textures_swapped.resize(m_desc.textures.size());
++        for (usize i = 0; i < m_desc.textures.size(); i++) {
++            if (auto img = other(m_desc.textures[i]); img.has_value()) {
++                ImageSlotsRef slots;
++                slots.slots                   = { img.value() };
++                m_desc.vk_textures_swapped[i] = slots;
++            }
++        }
++        if (auto img = other(m_desc.output); img.has_value()) {
++            m_desc.vk_output_swapped  = img.value();
++            m_desc.has_swapped_output = true;
++        }
++    }
++
+     SceneMesh& mesh = *(m_desc.node->Mesh());
+ 
+     std::vector<Uni_ShaderSpv> spvs;
+@@ -168,11 +233,25 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
                  return item.second;
              });
  
@@ -2882,7 +3616,7 @@ index 9b6acf1..a67fac2 100644
          }
      }
  
-@@ -250,6 +304,7 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+@@ -250,6 +329,7 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
              m_desc.blending = color_blend.blendEnable;
  
              SetAttachmentLoadOp(blendmode, loadOp);
@@ -2890,7 +3624,18 @@ index 9b6acf1..a67fac2 100644
          }
          auto opt = CreateRenderPass(device.handle(),
                                      VK_FORMAT_R8G8B8A8_UNORM,
-@@ -389,6 +444,12 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+@@ -284,6 +364,10 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
+             .layers          = 1,
+         };
+         VVK_CHECK_VOID_RE(device.handle().CreateFramebuffer(info, m_desc.fb));
++        if (m_desc.has_swapped_output) {
++            info.pAttachments = &m_desc.vk_output_swapped.view;
++            VVK_CHECK_VOID_RE(device.handle().CreateFramebuffer(info, m_desc.fb_swapped));
++        }
+     }
+ 
+     if (! ref.blocks.empty()) {
+@@ -389,10 +473,17 @@ void CustomShaderPass::prepare(Scene& scene, const Device& device, RenderingReso
  }
  
  void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
@@ -2902,8 +3647,36 @@ index 9b6acf1..a67fac2 100644
 +    m_desc.exec_count++;
      if (m_desc.update_op) m_desc.update_op();
  
-     auto&                   cmd    = rr.command;
-@@ -490,7 +551,11 @@ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
+-    auto&                   cmd    = rr.command;
+-    auto&                   outext = m_desc.vk_output.extent;
++    auto&                   cmd     = rr.command;
++    auto&                   outext  = m_desc.vk_output.extent;
++    const bool              swapped = m_desc.node != nullptr && m_desc.node->Swapped();
+     VkImageSubresourceRange base_srang {
+         .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+         .baseMipLevel   = 0,
+@@ -401,7 +492,10 @@ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
+         .layerCount     = VK_REMAINING_MIP_LEVELS,
+     };
+     for (usize i = 0; i < m_desc.vk_textures.size(); i++) {
+-        auto& slot    = m_desc.vk_textures[i];
++        auto& slot    = swapped && i < m_desc.vk_textures_swapped.size() &&
++                             m_desc.vk_textures_swapped[i].has_value()
++                            ? *m_desc.vk_textures_swapped[i]
++                            : m_desc.vk_textures[i];
+         int   binding = m_desc.vk_tex_binding[i];
+         if (binding < 0) continue;
+         if (slot.slots.empty()) continue;
+@@ -459,7 +553,7 @@ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
+         .sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .pNext       = nullptr,
+         .renderPass  = *m_desc.pipeline.pass,
+-        .framebuffer = *m_desc.fb,
++        .framebuffer = swapped && m_desc.has_swapped_output ? *m_desc.fb_swapped : *m_desc.fb,
+         .renderArea =
+             VkRect2D {
+                 .offset = { 0, 0 },
+@@ -490,7 +584,11 @@ void CustomShaderPass::execute(const Device&, RenderingResources& rr) {
          auto& buf = m_desc.vertex_bufs[i];
          cmd.BindVertexBuffers((u32)i, 1, &gpu_buf, &buf.offset);
      }
@@ -2917,10 +3690,18 @@ index 9b6acf1..a67fac2 100644
          cmd.DrawIndexed(m_desc.draw_count, 1, 0, 0, 0);
      } else {
 diff --git a/src/VulkanRender/CustomShaderPass.hpp b/src/VulkanRender/CustomShaderPass.hpp
-index 56abdf5..790d017 100644
+index 56abdf5..bf79a38 100644
 --- a/src/VulkanRender/CustomShaderPass.hpp
 +++ b/src/VulkanRender/CustomShaderPass.hpp
-@@ -21,6 +21,8 @@ public:
+@@ -2,6 +2,7 @@
+ #include "VulkanPass.hpp"
+ #include <string>
+ #include <vector>
++#include <optional>
+ 
+ #include "Vulkan/Device.hpp"
+ #include "Scene/Scene.h"
+@@ -21,6 +22,8 @@ public:
      struct Desc {
          // in
          SceneNode*               node { nullptr };
@@ -2929,6 +3710,18 @@ index 56abdf5..790d017 100644
          std::vector<std::string> textures;
          std::string              output;
          sprite_map_t             sprites_map;
+@@ -28,6 +31,11 @@ public:
+         // -----prepared
+         // vulkan texs
+         std::vector<ImageSlotsRef> vk_textures;
++        // switchable effects: the same pass with the two effect buffers exchanged
++        std::vector<std::optional<ImageSlotsRef>> vk_textures_swapped;
++        ImageParameters                           vk_output_swapped;
++        vvk::Framebuffer                          fb_swapped;
++        bool                                      has_swapped_output { false };
+         std::vector<i32>           vk_tex_binding;
+         ImageParameters            vk_output;
+ 
 diff --git a/src/VulkanRender/FinPass.cpp b/src/VulkanRender/FinPass.cpp
 index 3c38c90..955a29e 100644
 --- a/src/VulkanRender/FinPass.cpp
@@ -2999,8 +3792,55 @@ index bf00b41..2d42631 100644
  };
  
  } // namespace vulkan
+diff --git a/src/VulkanRender/PrePass.cpp b/src/VulkanRender/PrePass.cpp
+index 238f7a7..75cbc6b 100644
+--- a/src/VulkanRender/PrePass.cpp
++++ b/src/VulkanRender/PrePass.cpp
+@@ -34,11 +34,16 @@ void PrePass::prepare(Scene& scene, const Device& device, RenderingResources&) {
+     {
+         auto& sc           = scene.clearColor;
+         m_desc.clear_value = VkClearValue { sc[0], sc[1], sc[2], 1.0f };
++        m_desc.scene_color = &scene.clearColor;
+     }
+     setPrepared();
+ }
+ 
+ void PrePass::execute(const Device&, RenderingResources& rr) {
++    if (m_desc.scene_color != nullptr) { // a script can change it
++        const auto& sc     = *m_desc.scene_color;
++        m_desc.clear_value = VkClearValue { sc[0], sc[1], sc[2], 1.0f };
++    }
+     auto&                   cmd = rr.command;
+     VkImageSubresourceRange base_srang {
+         .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
+diff --git a/src/VulkanRender/PrePass.hpp b/src/VulkanRender/PrePass.hpp
+index 9877774..3945b12 100644
+--- a/src/VulkanRender/PrePass.hpp
++++ b/src/VulkanRender/PrePass.hpp
+@@ -21,6 +21,8 @@ public:
+         // prepared
+         ImageParameters vk_result;
+         VkClearValue    clear_value;
++
++        const std::array<float, 3>* scene_color { nullptr };
+     };
+ 
+     PrePass(const Desc&);
+diff --git a/src/VulkanRender/SceneToRenderGraph.cpp b/src/VulkanRender/SceneToRenderGraph.cpp
+index 3f1f36e..fda60c6 100644
+--- a/src/VulkanRender/SceneToRenderGraph.cpp
++++ b/src/VulkanRender/SceneToRenderGraph.cpp
+@@ -119,6 +119,8 @@ static void ToGraphPass(SceneNode* node, std::string_view output, i32 imgId, Ext
+                 nodePos++;
+             }
+         }
++        if (effs->Switchable() && effs->EffectCount() > 0)
++            ToGraphPass(effs->Bypass(), SpecTex_Default, node->ID(), extra);
+     };
+ 
+     if (node->Mesh() == nullptr) return;
 diff --git a/src/VulkanRender/VulkanRender.cpp b/src/VulkanRender/VulkanRender.cpp
-index 9fb7776..9c1dd4f 100644
+index 9fb7776..c2276ba 100644
 --- a/src/VulkanRender/VulkanRender.cpp
 +++ b/src/VulkanRender/VulkanRender.cpp
 @@ -86,6 +86,7 @@ struct VulkanRender::Impl {
@@ -3039,21 +3879,30 @@ index 9fb7776..9c1dd4f 100644
          m_with_surface = false;
      }
  
-@@ -479,6 +490,13 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
+@@ -476,9 +487,22 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
+         gPerCam.SetFov(algorism::CalculatePersperctiveFov(1000.0f, gCam.Height()));
+         break;
+     }
++    const double view_w = gCam.Width(), view_h = gCam.Height();
++    if (scene.zoom > 0.01 && scene.zoom != 1.0) {
++        gCam.SetWidth(view_w / scene.zoom);
++        gCam.SetHeight(view_h / scene.zoom);
++        gPerCam.SetFov(algorism::CalculatePersperctiveFov(1000.0f, gCam.Height()));
++    }
      gCam.Update();
      gPerCam.Update();
      scene.UpdateLinkedCamera("global");
 +    if (m_finpass) {
 +        // In aspect-fit mode the camera sees more than the scene: mask the outside.
 +        if (fillmode == FillMode::ASPECTFIT)
-+            m_finpass->setContentFraction((float)(sw / gCam.Width()), (float)(sh / gCam.Height()));
++            m_finpass->setContentFraction((float)(sw / view_w), (float)(sh / view_h));
 +        else
 +            m_finpass->setContentFraction(1.0f, 1.0f);
 +    }
  }
  
  void VulkanRender::Impl::clearLastRenderGraph() {
-@@ -528,11 +546,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
+@@ -528,11 +552,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg) {
  
      glslang::InitializeProcess();
      for (auto* p : m_passes) {
@@ -3351,8 +4200,58 @@ index 122c033..f815a8d 100644
      LOG_INFO("read puppet: mdlv: %d, nmdls: %d, mdla: %d, bones: %d, anims: %d",
               mdl.mdlv,
               mdl.mdls,
+diff --git a/src/WPParticleParser.cpp b/src/WPParticleParser.cpp
+index ab10e04..3032d61 100644
+--- a/src/WPParticleParser.cpp
++++ b/src/WPParticleParser.cpp
+@@ -199,7 +199,24 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json& wpj) {
+     };
+ }
+ 
+-ParticleInitOp WPParticleParser::genOverrideInitOp(const wpscene::ParticleInstanceoverride& over) {
++ParticleInitOp
++WPParticleParser::genOverrideInitOp(const wpscene::ParticleInstanceoverride& over,
++                                    std::shared_ptr<const ParticleDynamic>   dynamic) {
++    if (dynamic) {
++        const bool replace_color = over.overColor;
++        return [dynamic, replace_color](Particle& p, double) {
++            PM::MutiplyInitLifeTime(p, dynamic->lifetime);
++            PM::MutiplyInitAlpha(p, dynamic->alpha);
++            PM::MutiplyInitSize(p, dynamic->size);
++            PM::MutiplyVelocity(p, dynamic->speed);
++            const auto& c = dynamic->color;
++            if (! dynamic->hasColor) return;
++            if (replace_color)
++                PM::InitColor(p, c[0], c[1], c[2]);
++            else
++                PM::MutiplyInitColor(p, c[0], c[1], c[2]);
++        };
++    }
+     return [=](Particle& p, double) {
+         PM::MutiplyInitLifeTime(p, over.lifetime);
+         PM::MutiplyInitAlpha(p, over.alpha);
+diff --git a/src/WPParticleParser.hpp b/src/WPParticleParser.hpp
+index d8768e8..ba5840f 100644
+--- a/src/WPParticleParser.hpp
++++ b/src/WPParticleParser.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "Particle/ParticleEmitter.h"
++#include "Particle/ParticleSystem.h"
+ #include "wpscene/WPParticleObject.h"
+ 
+ namespace wallpaper
+@@ -10,6 +11,7 @@ public:
+     static ParticleOperatorOp genParticleOperatorOp(const nlohmann::json&,
+                                                     const wpscene::ParticleInstanceoverride&);
+     static ParticleEmittOp genParticleEmittOp(const wpscene::Emitter&, bool sort = false);
+-    static ParticleInitOp  genOverrideInitOp(const wpscene::ParticleInstanceoverride&);
++    static ParticleInitOp  genOverrideInitOp(const wpscene::ParticleInstanceoverride&,
++                                             std::shared_ptr<const ParticleDynamic> = nullptr);
+ };
+ } // namespace wallpaper
 diff --git a/src/WPSceneParser.cpp b/src/WPSceneParser.cpp
-index d4aae81..085303c 100644
+index d4aae81..1e68090 100644
 --- a/src/WPSceneParser.cpp
 +++ b/src/WPSceneParser.cpp
 @@ -10,6 +10,7 @@
@@ -3363,16 +4262,39 @@ index d4aae81..085303c 100644
  #include "WPTexImageParser.hpp"
  #include "WPParticleParser.hpp"
  #include "WPSoundParser.hpp"
-@@ -37,6 +38,8 @@
+@@ -26,6 +27,7 @@
+ #include "wpscene/WPScene.h"
+ 
+ #include "Fs/VFS.h"
++#include "Audio/SoundControl.h"
+ 
+ #include <algorithm>
+ #include <iostream>
+@@ -37,6 +39,10 @@
  #include <functional>
  #include <regex>
  #include <variant>
++#include <charconv>
 +#include <set>
++#include <map>
 +#include <cstdlib>
  #include <Eigen/Dense>
  
  using namespace wallpaper;
-@@ -55,6 +58,16 @@ struct ParseContext {
+@@ -44,6 +50,12 @@ using namespace Eigen;
+ 
+ std::string getAddr(void* p) { return std::to_string(reinterpret_cast<intptr_t>(p)); }
+ 
++// position of a scripted value inside an effect
++struct SlotRef {
++    usize slot { 0 };
++    usize pass { 0 }; // materials of the effect, for shader constants
++};
++
+ struct ParseContext {
+     std::shared_ptr<Scene> scene;
+     WPShaderValueUpdater*  shader_updater;
+@@ -55,6 +67,22 @@ struct ParseContext {
      std::shared_ptr<SceneNode> effect_camera_node;
      std::shared_ptr<SceneNode> global_camera_node;
      std::shared_ptr<SceneNode> global_perspective_camera_node;
@@ -3382,23 +4304,147 @@ index d4aae81..085303c 100644
 +        SceneNode*              trans { nullptr };
 +        std::vector<SceneNode*> mats;
 +        std::array<float, 3>    offset { 0.0f, 0.0f, 0.0f };
-+        bool                    can_hide { true }; // unused, kept for layout
++        bool                    can_parent { true }; // fullscreen layers have no position
 +        std::vector<SceneNode*> all;               // every node that draws this layer
 +    };
 +    std::unordered_map<i32, ScriptNodes> script_nodes;
++
++    // what scripts drive inside each object, filled in while the object is loaded
++    std::map<std::pair<i32, usize>, std::vector<SlotRef>> effect_slots; // object id, effect index
++    std::map<i32, std::vector<usize>>                     particle_slots;
++    std::map<i32, std::shared_ptr<audio::SoundControl>>   sounds;
++    std::vector<SceneScriptSlot>                          slots;
  };
  
  using WPObjectVar = std::variant<wpscene::WPImageObject, wpscene::WPParticleObject,
-@@ -447,7 +460,7 @@ void LoadConstvalue(SceneMaterial& material, const wpscene::WPMaterial& wpmat,
-             glname = info.alias.at(name);
-         } else {
-             for (const auto& el : info.alias) {
+@@ -64,11 +92,12 @@ namespace
+ {
+ // mapRate < 1.0
+ void GenCardMesh(SceneMesh& mesh, const std::array<uint16_t, 2> size,
+-                 const std::array<float, 2> mapRate = { 1.0f, 1.0f }) {
+-    float left   = -(size[0] / 2.0f);
+-    float right  = size[0] / 2.0f;
+-    float bottom = -(size[1] / 2.0f);
+-    float top    = size[1] / 2.0f;
++                 const std::array<float, 2> mapRate = { 1.0f, 1.0f },
++                 const std::array<float, 2> shift   = { 0.0f, 0.0f }) {
++    float left   = -(size[0] / 2.0f) + shift[0];
++    float right  = size[0] / 2.0f + shift[0];
++    float bottom = -(size[1] / 2.0f) + shift[1];
++    float top    = size[1] / 2.0f + shift[1];
+     float z      = 0.0f;
+ 
+     float tw = mapRate[0], th = mapRate[1];
+@@ -161,11 +190,12 @@ void LoadControlPoint(ParticleSubSystem& pSys, const wpscene::Particle& wp) {
+     }
+ }
+ void LoadInitializer(ParticleSubSystem& pSys, const wpscene::Particle& wp,
+-                     const wpscene::ParticleInstanceoverride& over) {
++                     const wpscene::ParticleInstanceoverride& over,
++                     const std::shared_ptr<ParticleDynamic>&  dynamic) {
+     for (const auto& ini : wp.initializers) {
+         pSys.AddInitializer(WPParticleParser::genParticleInitOp(ini));
+     }
+-    if (over.enabled) pSys.AddInitializer(WPParticleParser::genOverrideInitOp(over));
++    if (over.enabled) pSys.AddInitializer(WPParticleParser::genOverrideInitOp(over, dynamic));
+ }
+ void LoadOperator(ParticleSubSystem& pSys, const wpscene::Particle& wp,
+                   const wpscene::ParticleInstanceoverride& over) {
+@@ -418,22 +448,29 @@ const auto& f1     = texh.spriteAnim.GetCurFrame();
+     return true;
+ }
+ 
+-void LoadAlignment(SceneNode& node, std::string_view align, Vector2f size) {
+-    Vector3f trans = node.Translate();
++// where the middle of a layer is, seen from its origin
++std::array<float, 2> AlignmentShift(std::string_view align, Vector2f size) {
++    std::array<float, 2> shift { 0.0f, 0.0f };
+     size *= 0.5f;
+-    size.y() *= 1.0f;
+ 
+     auto contains = [&](std::string_view s) {
+         return align.find(s) != std::string::npos;
+     };
+ 
+     // topleft top center ...
+-    if (contains("top")) trans.y() -= size.y();
+-    if (contains("left")) trans.x() += size.x();
+-    if (contains("right")) trans.x() -= size.x();
+-    if (contains("bottom")) trans.y() += size.y();
++    if (contains("top")) shift[1] -= size.y();
++    if (contains("left")) shift[0] += size.x();
++    if (contains("right")) shift[0] -= size.x();
++    if (contains("bottom")) shift[1] += size.y();
++    return shift;
++}
+ 
+-    node.SetTranslate(trans);
++// uniform behind the name a scene uses for a shader setting, empty if there is none
++std::string UniformName(const std::string& name, const WPShaderInfo& info) {
++    if (info.alias.count(name) != 0) return info.alias.at(name);
++    for (const auto& el : info.alias)
++        if (el.second.size() > 2 && el.second.substr(2) == name) return el.second;
++    return {};
+ }
+ 
+ void LoadConstvalue(SceneMaterial& material, const wpscene::WPMaterial& wpmat,
+@@ -442,17 +479,7 @@ void LoadConstvalue(SceneMaterial& material, const wpscene::WPMaterial& wpmat,
+     for (const auto& cs : wpmat.constantshadervalues) {
+         const auto&               name  = cs.first;
+         const std::vector<float>& value = cs.second;
+-        std::string               glname;
+-        if (info.alias.count(name) != 0) {
+-            glname = info.alias.at(name);
+-        } else {
+-            for (const auto& el : info.alias) {
 -                if (el.second.substr(2) == name) {
-+                if ((el.second.size() > 2 && el.second.substr(2) == name)) {
-                     glname = el.second;
-                     break;
-                 }
-@@ -569,7 +582,10 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+-                    glname = el.second;
+-                    break;
+-                }
+-            }
+-        }
++        const std::string         glname = UniformName(name, info);
+         if (glname.empty()) {
+             LOG_ERROR("ShaderValue: %s not found in glsl", name.c_str());
+         } else {
+@@ -472,8 +499,8 @@ void ParseCamera(ParseContext& context, wpscene::WPSceneGeneral& general) {
+     scene.sceneGraph->AppendChild(context.effect_camera_node);
+ 
+     // global camera
+-    scene.cameras["global"] = std::make_shared<SceneCamera>((context.ortho_w / (i32)general.zoom),
+-                                                            (context.ortho_h / (i32)general.zoom),
++    scene.cameras["global"] = std::make_shared<SceneCamera>(context.ortho_w, // zoom: UpdateCameraFillMode
++                                                            context.ortho_h,
+                                                             -5000.0f,
+                                                             5000.0f);
+     scene.activeCamera      = scene.cameras.at("global").get();
+@@ -558,6 +585,25 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+         wpimgobj.effects.push_back(colorEffect);
+     }
+ 
++    // effects shown and hidden by a script stay loaded and are skipped while hidden
++    std::set<usize> switched;
++    bool            uses_previous = false;
++    for (const auto& eff : wpimgobj.effects)
++        for (const auto& c : eff.commands)
++            if (eff.visible && (c.target == "previous" || c.source == "previous")) uses_previous = true;
++    for (usize i = 0; i < wpimgobj.effects.size(); i++) {
++        auto it = context.effect_slots.find({ wpimgobj.id, i });
++        if (it == context.effect_slots.end()) continue;
++        for (const auto& ref : it->second) {
++            const auto& slot = context.slots[ref.slot];
++            if (slot.kind != SceneScriptSlot::Kind::EffectVisible) continue;
++            if (uses_previous) // copies a fixed buffer, can't be reordered: keep the start value
++                wpimgobj.effects[i].visible = wpimgobj.effects[i].visible && slot.value[0] > 0.5f;
++            else if (wpimgobj.effects[i].visible)
++                switched.insert(i);
++        }
++    }
++
+     int32_t count_eff = 0;
+     for (const auto& wpeffobj : wpimgobj.effects) {
+         if (wpeffobj.visible) count_eff++;
+@@ -569,7 +615,10 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
      bool hasPuppet = ! wpimgobj.puppet.empty();
      (void)hasPuppet;
  
@@ -3410,12 +4456,22 @@ index d4aae81..085303c 100644
      // skip no effect compose layer
      // it's not the correct behaviour, but do it for now
      if (! hasEffect && isCompose) return;
-@@ -594,6 +610,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
-     LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
+@@ -591,9 +640,24 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+     auto spImgNode = std::make_shared<SceneNode>(Vector3f(wpimgobj.origin.data()),
+                                                  Vector3f(wpimgobj.scale.data()),
+                                                  Vector3f(wpimgobj.angles.data()));
+-    LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
++    auto align_shift =
++        AlignmentShift(wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
++    if (puppet || isCompose) { // the mesh has to stay centered
++        spImgNode->SetTranslate(spImgNode->Translate() +
++                                Vector3f { align_shift[0], align_shift[1], 0.0f });
++        align_shift = { 0.0f, 0.0f };
++    }
      spImgNode->ID() = wpimgobj.id;
  
 +    ParseContext::ScriptNodes script_nodes;
-+    script_nodes.can_hide = ! (wpimgobj.fullscreen || isCompose);
++    script_nodes.can_parent = ! wpimgobj.fullscreen;
 +    script_nodes.trans = spImgNode.get();
 +    script_nodes.mats.push_back(spImgNode.get());
 +    script_nodes.all.push_back(spImgNode.get());
@@ -3426,7 +4482,7 @@ index d4aae81..085303c 100644
      SceneMaterial     material;
      WPShaderValueData svData;
  
-@@ -639,7 +664,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -639,7 +703,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
              glname = shaderInfo.alias.at(name);
          } else {
              for (const auto& el : shaderInfo.alias) {
@@ -3435,7 +4491,26 @@ index d4aae81..085303c 100644
                      glname = el.second;
                      break;
                  }
-@@ -731,6 +756,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -686,9 +750,16 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+             }
+         }
+         if (! puppet) {
+-            GenCardMesh(mesh, { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, mapRate);
++            // The aligned edge stays in place when the layer is scaled or rotated. With
++            // effects only the last pass draws in the scene.
++            GenCardMesh(mesh,
++                        { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] },
++                        mapRate,
++                        hasEffect ? std::array<float, 2> { 0.0f, 0.0f } : align_shift);
+             GenCardMesh(effct_final_mesh,
+-                        { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] });
++                        { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] },
++                        { 1.0f, 1.0f },
++                        align_shift);
+         }
+     }
+     // material blendmode for last step to use
+@@ -731,6 +802,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
              spImgNode.get(), wpimgobj.size[0], wpimgobj.size[1], effect_ppong_a, effect_ppong_b);
          {
              imgEffectLayer->SetFinalBlend(imgBlendMode);
@@ -3443,7 +4518,7 @@ index d4aae81..085303c 100644
              imgEffectLayer->FinalMesh().ChangeMeshDataFrom(effct_final_mesh);
              imgEffectLayer->FinalNode().CopyTrans(*spImgNode);
              if (isCompose) {
-@@ -738,6 +764,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -738,6 +810,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                  spImgNode->CopyTrans(SceneNode());
              }
              scene.cameras.at(nodeAddr)->AttatchImgEffect(imgEffectLayer);
@@ -3453,7 +4528,40 @@ index d4aae81..085303c 100644
          }
          // set renderTarget for ping-pong operate
          {
-@@ -837,6 +866,14 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -749,16 +824,17 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+             if (wpimgobj.fullscreen) {
+                 scene.renderTargets[effect_ppong_a].bind = { .enable = true, .screen = true };
+             }
++            // passes may exchange the two buffers later, both have to stay the same images
++            if (! switched.empty()) scene.renderTargets[effect_ppong_a].allowReuse = false;
+             scene.renderTargets[effect_ppong_b] = scene.renderTargets.at(effect_ppong_a);
+         }
+ 
+-        int32_t i_eff = -1;
++        usize eff_index = 0;
+         for (const auto& wpeffobj : wpimgobj.effects) {
+-            i_eff++;
+-            if (! wpeffobj.visible) {
+-                i_eff--;
+-                continue;
+-            }
++            const usize this_eff = eff_index++;
++            if (! wpeffobj.visible) continue;
++            const auto eff_slots = context.effect_slots.find({ wpimgobj.id, this_eff });
++            const bool has_slots = eff_slots != context.effect_slots.end();
+             std::shared_ptr<SceneImageEffect> imgEffect = std::make_shared<SceneImageEffect>();
+ 
+             // this will be replace when resolve, use here to get rt info
+@@ -773,6 +849,8 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+                 for (usize i = 0; i < wpeffobj.fbos.size(); i++) {
+                     const auto& wpfbo  = wpeffobj.fbos.at(i);
+                     std::string rtname = wpfbo.name + "_" + effaddr;
++                    // only names with this prefix are looked up among the render targets
++                    if (! IsSpecTex(rtname)) rtname = std::string(WE_SPEC_PREFIX) + rtname;
+                     if (wpimgobj.fullscreen) {
+                         scene.renderTargets[rtname]      = { 2, 2, true };
+                         scene.renderTargets[rtname].bind = {
+@@ -837,6 +915,14 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                          }
                      }
                  }
@@ -3468,23 +4576,117 @@ index d4aae81..085303c 100644
                  if (wpmat.textures.size() == 0) wpmat.textures.resize(1);
                  if (wpmat.textures.at(0).empty()) {
                      wpmat.textures[0] = inRT;
-@@ -876,6 +913,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+@@ -875,18 +961,76 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+                 spMesh->AddMaterial(std::move(material));
                  spEffNode->AddMesh(spMesh);
  
++                if (has_slots) {
++                    for (const auto& ref : eff_slots->second) {
++                        auto& slot = context.slots[ref.slot];
++                        if (slot.kind != SceneScriptSlot::Kind::Uniform || ref.pass != i_mat) continue;
++                        slot.uniform = UniformName(slot.name, wpEffShaderInfo);
++                        if (slot.uniform.empty())
++                            LOG_INFO("scenescript: setting '%s' of '%s' is not used by its shader",
++                                     slot.name.c_str(), wpeffobj.name.c_str());
++                        else
++                            slot.node = spEffNode.get();
++                    }
++                }
++
                  context.shader_updater->SetNodeData(spEffNode.get(), svData);
 +                script_nodes.all.push_back(spEffNode.get());
                  imgEffect->nodes.push_back({ matOutRT, spEffNode });
              }
  
-@@ -886,6 +924,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
+-            if (eff_mat_ok)
++            if (eff_mat_ok) {
+                 imgEffectLayer->AddEffect(imgEffect);
+-            else {
++                if (has_slots && switched.count(this_eff)) {
++                    for (const auto& ref : eff_slots->second) {
++                        auto& slot = context.slots[ref.slot];
++                        if (slot.kind != SceneScriptSlot::Kind::EffectVisible) continue;
++                        slot.effectLayer = imgEffectLayer;
++                        slot.effect      = imgEffect;
++                    }
++                }
++            } else {
+                 LOG_ERROR("effect \'%s\' failed to load", wpeffobj.name.c_str());
++                if (has_slots) // the nodes of a dropped effect go away
++                    for (const auto& ref : eff_slots->second) context.slots[ref.slot].node = nullptr;
++            }
++        }
++
++        if (! switched.empty()) {
++            // draws the layer when its last effect is hidden
++            auto                bypass = std::make_shared<SceneNode>();
++            wpscene::WPMaterial wpmat;
++            nlohmann::json      jmat;
++            SceneMaterial       bmat;
++            WPShaderValueData   bdata;
++            WPShaderInfo        binfo;
++            wpmat.blending          = "normal";
++            binfo.baseConstSvs      = context.global_base_uniforms;
++            binfo.baseConstSvs["g_Color4"]     = std::array<float, 4> { 1.0f, 1.0f, 1.0f, 1.0f };
++            binfo.baseConstSvs["g_UserAlpha"]  = 1.0f;
++            binfo.baseConstSvs["g_Brightness"] = 1.0f;
++            const bool ok =
++                PARSE_JSON(fs::GetFileContent(vfs, "/assets/materials/util/effectpassthrough.json"),
++                           jmat) &&
++                wpmat.FromJson(jmat) && (wpmat.textures = { effect_ppong_a }, true) &&
++                LoadMaterial(vfs, wpmat, context.scene.get(), bypass.get(), &bmat, &bdata, &binfo);
++            if (ok) {
++                bdata.parallaxDepth = { wpimgobj.parallaxDepth[0], wpimgobj.parallaxDepth[1] };
++                auto bmesh          = std::make_shared<SceneMesh>();
++                bmesh->AddMaterial(std::move(bmat));
++                bypass->AddMesh(bmesh);
++                context.shader_updater->SetNodeData(bypass.get(), bdata);
++                script_nodes.all.push_back(bypass.get());
++                imgEffectLayer->SetSwitchable(bypass);
++            } else {
++                LOG_ERROR("scenescript: effects of '%s' can't be switched", wpimgobj.name.c_str());
              }
          }
      }
 +    context.script_nodes[wpimgobj.id] = script_nodes;
      context.scene->sceneGraph->AppendChild(spImgNode);
++    // a compose layer samples the screen where the layer is: follow it when it moves
++    if (hasEffect && isCompose) spImgNode->SetTransProxy(script_nodes.trans);
  }
  
-@@ -938,6 +977,10 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+ struct ParticleChildPtr {
+@@ -898,7 +1042,8 @@ struct ParticleChildPtr {
+ };
+ 
+ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartobj,
+-                      ParticleChildPtr child_ptr = {}) {
++                      ParticleChildPtr                 child_ptr = {},
++                      std::shared_ptr<ParticleDynamic> dynamic   = nullptr) {
+     struct ChildData {
+         ChildData() = default;
+         ChildData(const wpscene::ParticleChild& o)
+@@ -935,9 +1080,31 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+ 
+     wpscene::ParticleInstanceoverride override = wppartobj.instanceoverride;
+ 
++    if (! is_child) {
++        if (auto it = context.particle_slots.find(wppartobj.id); it != context.particle_slots.end()) {
++            dynamic           = std::make_shared<ParticleDynamic>();
++            dynamic->count    = override.count;
++            dynamic->rate     = override.rate;
++            dynamic->alpha    = override.alpha;
++            dynamic->size     = override.size;
++            dynamic->lifetime = override.lifetime;
++            dynamic->speed    = override.speed;
++            if (override.overColor)
++                dynamic->Set("color", { override.color.begin(), override.color.end() });
++            else if (override.overColorn)
++                dynamic->Set("colorn", { override.colorn.begin(), override.colorn.end() });
++            for (usize i : it->second) context.slots[i].particle = dynamic;
++        }
++    }
++    if (dynamic) override.enabled = true;
++
      auto& particle_obj = *p_particle_obj;
      auto& vfs          = *context.vfs;
  
@@ -3495,7 +4697,29 @@ index d4aae81..085303c 100644
      auto wppartRenderer = particle_obj.renderers.at(0);
      bool render_rope    = sstart_with(wppartRenderer.name, "rope");
      bool hastrail       = send_with(wppartRenderer.name, "trail");
-@@ -1067,8 +1110,13 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+@@ -1040,8 +1207,9 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+             }
+         });
+ 
+-    LoadEmitter(*particleSub, particle_obj, override.count, render_rope);
+-    LoadInitializer(*particleSub, particle_obj, override);
++    if (dynamic) particleSub->SetDynamic(dynamic);
++    LoadEmitter(*particleSub, particle_obj, dynamic ? 1.0f : override.count, render_rope);
++    LoadInitializer(*particleSub, particle_obj, override, dynamic);
+     LoadOperator(*particleSub, particle_obj, override);
+     LoadControlPoint(*particleSub, particle_obj);
+ 
+@@ -1057,7 +1225,8 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
+                              .node_parent       = spNode.get(),
+                              .particle_parent   = particleSub.get(),
+                              .max_instancecount = child_ptr.max_instancecount,
+-                         });
++                         },
++                         dynamic);
+     }
+ 
+     if (is_child)
+@@ -1067,8 +1236,13 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
  
      if (is_child)
          child_ptr.node_parent->AppendChild(spNode);
@@ -3510,7 +4734,7 @@ index d4aae81..085303c 100644
  }
  
  void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
-@@ -1088,19 +1136,194 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
+@@ -1088,19 +1262,328 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
  template<typename T>
  void AddWPObject(std::vector<WPObjectVar>& objs, const nlohmann::json& json_obj, fs::VFS& vfs) {
      T wpobj;
@@ -3643,8 +4867,98 @@ index d4aae81..085303c 100644
 +    }
 +}
 +
++// start value of a scripted setting: number, bool or "x y z"
++std::vector<float> ScriptValue(const nlohmann::json& v, bool& is_bool) {
++    is_bool = v.is_boolean();
++    if (v.is_boolean()) return { v.get<bool>() ? 1.0f : 0.0f };
++    if (v.is_number()) return { v.get<float>() };
++    std::vector<float> out;
++    if (v.is_string()) {
++        const std::string s = v.get<std::string>();
++        const char*       p = s.data();
++        const char*       e = p + s.size();
++        while (p < e) {
++            if (*p == ' ' || *p == ',') {
++                p++;
++                continue;
++            }
++            float f { 0.0f };
++            auto [next, err] = std::from_chars(p, e, f);
++            if (err != std::errc {}) return {};
++            out.push_back(f);
++            p = next;
++        }
++    }
++    return out.size() <= 4 ? out : std::vector<float> {};
++}
++
++// a script attached to `owner[key]`; false if there is none or its value is not usable
++bool ScriptBindingOf(const std::string& key, const nlohmann::json& v, SceneScriptBinding& b) {
++    if (! v.is_object() || ! v.contains("script") || ! v.at("script").is_string()) return false;
++    b.property = key;
++    b.source   = v.at("script").get<std::string>();
++    if (v.contains("scriptproperties")) b.scriptProperties = v.at("scriptproperties").dump();
++    return true;
++}
++
++// scripts of the settings inside an object (or of the scene's general settings)
++void AddScriptSlot(ParseContext& context, SceneScriptLayer& l, SceneScriptSlot::Kind kind,
++                   const std::string& key, const nlohmann::json& v, const std::string& effect_name,
++                   const std::function<void(usize)>& place) {
++    SceneScriptBinding b;
++    if (! ScriptBindingOf(key, v, b) || ! v.contains("value")) return;
++    SceneScriptSlot slot;
++    slot.kind       = kind;
++    slot.name       = key;
++    slot.effectName = effect_name;
++    slot.value      = ScriptValue(v.at("value"), slot.isBool);
++    if (slot.value.empty()) return;
++    const usize index = context.slots.size();
++    b.slot            = (i32)index;
++    context.slots.push_back(std::move(slot));
++    l.bindings.push_back(std::move(b));
++    place(index);
++}
++
++void CollectScriptSlots(ParseContext& context, SceneScriptLayer& l, nlohmann::json& obj) {
++    using K = SceneScriptSlot::Kind;
++    if (obj.contains("effects") && obj.at("effects").is_array()) {
++        usize i_eff = 0;
++        for (auto& eff : obj.at("effects")) {
++            const usize i = i_eff++;
++            if (! eff.is_object()) continue;
++            std::string name;
++            if (eff.contains("name") && eff.at("name").is_string()) name = eff.at("name").get<std::string>();
++            auto& refs = context.effect_slots[{ l.id, i }];
++            if (eff.contains("passes") && eff.at("passes").is_array()) {
++                usize i_pass = 0;
++                for (const auto& pass : eff.at("passes")) {
++                    const usize p = i_pass++;
++                    if (! pass.is_object() || ! pass.contains("constantshadervalues")) continue;
++                    for (const auto& c : pass.at("constantshadervalues").items())
++                        AddScriptSlot(context, l, K::Uniform, c.key(), c.value(), name,
++                                      [&](usize s) { refs.push_back({ s, p }); });
++                }
++            }
++            if (eff.contains("visible")) {
++                const usize before = refs.size();
++                AddScriptSlot(context, l, K::EffectVisible, "visible", eff.at("visible"), name,
++                              [&](usize s) { refs.push_back({ s, 0 }); });
++                // load it even when it starts hidden
++                if (refs.size() > before) eff["visible"]["value"] = true;
++            }
++            if (refs.empty()) context.effect_slots.erase({ l.id, i });
++        }
++    }
++    if (obj.contains("instanceoverride") && obj.at("instanceoverride").is_object()) {
++        for (const auto& o : obj.at("instanceoverride").items())
++            AddScriptSlot(context, l, K::Particle, o.key(), o.value(), "",
++                          [&](usize s) { context.particle_slots[l.id].push_back(s); });
++    }
++}
++
 +// collect layers + script bindings, and keep script-toggled hidden objects parseable
-+std::vector<SceneScriptLayer> CollectScriptLayers(nlohmann::json& objects) {
++std::vector<SceneScriptLayer> CollectScriptLayers(ParseContext& context, nlohmann::json& objects) {
 +    std::vector<SceneScriptLayer> layers;
 +    for (auto& obj : objects) {
 +        if (! obj.is_object()) continue;
@@ -3664,31 +4978,75 @@ index d4aae81..085303c 100644
 +        ScriptReadVec(ScriptPropValue(obj, "scale"), l.scale);
 +        ScriptReadVec(ScriptPropValue(obj, "angles"), l.angles);
 +        ScriptReadVec(ScriptPropValue(obj, "color"), l.color);
-+        ScriptReadVec(ScriptPropValue(obj, "size"), l.size);
++        ScriptReadVec(ScriptPropValue(obj, obj.contains("contentsize") ? "contentsize" : "size"), l.size);
++        if (auto* a = ScriptPropValue(obj, "alignment"); a && a->is_string())
++            l.anchor = AlignmentShift(a->get<std::string>(), { l.size[0], l.size[1] });
 +        if (auto* a = ScriptPropValue(obj, "alpha"); a && a->is_number()) l.alpha = a->get<float>();
 +        if (auto* v = ScriptPropValue(obj, "visible"); v && v->is_boolean()) l.visible = v->get<bool>();
 +        if (auto* t = ScriptPropValue(obj, "text"); t && t->is_string()) l.text = t->get<std::string>();
++        if (auto* v = ScriptPropValue(obj, "volume"); v && v->is_number()) l.volume = v->get<float>();
 +
 +        for (auto it = obj.begin(); it != obj.end(); ++it) {
-+            const auto& v = it.value();
-+            if (! v.is_object() || ! v.contains("script") || ! v.at("script").is_string()) continue;
 +            SceneScriptBinding b;
-+            b.property = it.key();
-+            b.source   = v.at("script").get<std::string>();
-+            if (v.contains("scriptproperties")) b.scriptProperties = v.at("scriptproperties").dump();
-+            l.bindings.push_back(std::move(b));
++            if (ScriptBindingOf(it.key(), it.value(), b)) l.bindings.push_back(std::move(b));
 +        }
++        CollectScriptSlots(context, l, obj);
 +        // a layer hidden at start but shown by its script must still be loaded;
 +        // it starts hidden through SceneNode::SetVisible on the first frame
 +        bool visible_scripted = false;
 +        for (const auto& b : l.bindings)
-+            if (b.property == "visible") visible_scripted = true;
++            if (b.property == "visible" && b.slot < 0) visible_scripted = true;
 +        if (visible_scripted && ! l.visible && obj.at("visible").is_object()) {
 +            obj["visible"]["value"] = true;
 +        }
 +        layers.push_back(std::move(l));
 +    }
 +    return layers;
++}
++// Objects inside a hidden group are hidden too. Groups that a script may show again are
++// left alone: the script layer hides their children at runtime.
++std::set<i32> HiddenByParent(const nlohmann::json&                objects,
++                             const std::vector<SceneScriptLayer>& script_layers) {
++    struct Info {
++        i32  parent { -1 };
++        bool hidden { false };
++    };
++    std::unordered_map<i32, Info> info;
++    std::set<i32>                 scripted, out;
++    for (const auto& l : script_layers) {
++        for (const auto& b : l.bindings) {
++            if (b.slot < 0 && b.property == "visible") scripted.insert(l.id);
++            const auto has = [&b](const char* s) { return b.source.find(s) != std::string::npos; };
++            // reaches other layers and changes their visibility
++            if ((has(".visible") || has("setVisible")) &&
++                (has("getLayer") || has("getParent") || has("getChildren") || has("enumerateLayers")))
++                return out;
++        }
++    }
++    if (! objects.is_array()) return out;
++    for (const auto& obj : objects) {
++        if (! obj.is_object() || ! obj.contains("id") || ! obj.at("id").is_number()) continue;
++        Info i;
++        if (obj.contains("parent") && obj.at("parent").is_number()) i.parent = obj.at("parent").get<i32>();
++        const i32 id = obj.at("id").get<i32>();
++        if (const auto* v = ScriptPropValue(obj, "visible"); v && v->is_boolean())
++            i.hidden = ! v->get<bool>() && ! scripted.count(id);
++        info[id] = i;
++    }
++    for (const auto& [id, i] : info) {
++        i32 p = i.parent;
++        for (int n = 0; n < 64; n++) {
++            auto it = info.find(p);
++            if (it == info.end()) break;
++            if (it->second.hidden) {
++                out.insert(id);
++                break;
++            }
++            p = it->second.parent;
++        }
++    }
++    if (! out.empty()) LOG_INFO("%zu objects skipped: their group is hidden", out.size());
++    return out;
 +}
  } // namespace
  
@@ -3707,7 +5065,7 @@ index d4aae81..085303c 100644
      wpscene::WPScene sc;
      sc.FromJson(json);
      //	LOG_INFO(nlohmann::json(sc).dump(4));
-@@ -1109,6 +1332,45 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+@@ -1109,7 +1592,60 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
  
      std::vector<WPObjectVar> wp_objs;
  
@@ -3743,17 +5101,37 @@ index d4aae81..085303c 100644
 +    std::vector<SceneScriptLayer> script_layers;
 +    if (m_scripts_enabled && json.contains("objects") && json.at("objects").is_array()) {
 +        try {
-+            script_layers = CollectScriptLayers(json.at("objects"));
++            script_layers = CollectScriptLayers(context, json.at("objects"));
++            if (json.contains("general") && json.at("general").is_object()) {
++                SceneScriptLayer scene_layer; // always the last one, see ScenePrelude.js
++                scene_layer.kind = "scene";
++                for (const auto& g : json.at("general").items())
++                    AddScriptSlot(context, scene_layer, SceneScriptSlot::Kind::General, g.key(),
++                                  g.value(), "", [](usize) {});
++                if (! scene_layer.bindings.empty()) script_layers.push_back(std::move(scene_layer));
++            }
 +        } catch (const std::exception& e) {
 +            LOG_ERROR("scenescript: collect failed: %s", e.what());
 +            script_layers.clear();
++            context.slots.clear();
++            context.effect_slots.clear();
++            context.particle_slots.clear();
 +        }
 +    }
++    const std::set<i32> hidden_objs = HiddenByParent(json.at("objects"), script_layers);
 +
      for (auto& obj : json.at("objects")) {
++        if (obj.contains("id") && obj.at("id").is_number() && hidden_objs.count(obj.at("id").get<i32>()))
++            continue;
          if (obj.contains("image") && ! obj.at("image").is_null()) {
              AddWPObject<wpscene::WPImageObject>(wp_objs, obj, vfs);
-@@ -1158,6 +1420,11 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+         } else if (obj.contains("particle") && ! obj.at("particle").is_null()) {
+@@ -1154,10 +1690,16 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+     }
+ 
+     context.scene->scene_id = scene_id;
++    context.scene->zoom     = sc.general.zoom > 0.01f ? sc.general.zoom : 1.0;
+ 
      WPShaderParser::InitGlslang();
  
      for (WPObjectVar& obj : wp_objs) {
@@ -3765,7 +5143,16 @@ index d4aae81..085303c 100644
          std::visit(visitor::overload {
                         [&context](wpscene::WPImageObject& obj) {                           
                              ParseImageObj(context, obj);
-@@ -1173,8 +1440,169 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+@@ -1166,15 +1708,188 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
+                            ParseParticleObj(context, obj);
+                        },
+                        [&context, &sm](wpscene::WPSoundObject& obj) {
+-                           WPSoundParser::Parse(obj, *context.vfs, sm);
++                           auto control = WPSoundParser::Parse(obj, *context.vfs, sm);
++                           if (obj.id >= 0) context.sounds[obj.id] = control;
+                        },
+                        [&context](wpscene::WPLightObject& obj) {
+                            ParseLightObj(context, obj);
                         },
                     },
                     obj);
@@ -3806,7 +5193,7 @@ index d4aae81..085303c 100644
 +            auto pi = context.script_nodes.find(r.parent);
 +            if (ci == context.script_nodes.end() || pi == context.script_nodes.end()) continue;
 +            if (ci->second.trans == nullptr || pi->second.trans == nullptr) continue;
-+            if (! ci->second.can_hide) continue; // fullscreen / compose layers stay global
++            if (! ci->second.can_parent) continue;
 +            // guard against cycles
 +            bool cycle = false;
 +            for (i32 a = r.parent, n = 0; a >= 0 && n < 64; n++) {
@@ -3854,6 +5241,12 @@ index d4aae81..085303c 100644
 +                                                  : SceneAnimTrack::Mode::Loop;
 +                    }
 +                }
++                if (an.contains("relative") && an.at("relative").is_boolean())
++                    tr.relative = an.at("relative").get<bool>();
++                if (an.contains("options") && an.at("options").is_object() &&
++                    an.at("options").contains("startpaused") &&
++                    an.at("options").at("startpaused").is_boolean())
++                    tr.paused = an.at("options").at("startpaused").get<bool>();
 +                bool any = false;
 +                for (usize c = 0; c < 3; c++) {
 +                    std::string ck = "c" + std::to_string(c);
@@ -3926,7 +5319,12 @@ index d4aae81..085303c 100644
 +                l.translateOffset = it->second.offset;
 +                l.allNodes        = it->second.all;
 +            }
++            if (auto it = context.sounds.find(l.id); it != context.sounds.end()) l.sound = it->second;
 +        }
++        context.scene->scriptSlots = std::move(context.slots);
++        // effects that start hidden
++        for (const auto& slot : context.scene->scriptSlots)
++            if (slot.kind == SceneScriptSlot::Kind::EffectVisible) slot.Apply(*context.scene);
 +        context.scene->scriptsEnabled = nbind > 0;
 +        context.scene->scriptLayers   = std::move(script_layers);
 +        LOG_INFO("scenescript: %zu layers, %zu script bindings",
@@ -4035,10 +5433,19 @@ index 7c3eaec..e560280 100644
      glslang::TShader                 shader(ToGLSL(type));
      const EShMessages emsg { (EShMessages)(EShMsgDefault | EShMsgSpvRules | EShMsgRelaxedErrors |
 diff --git a/src/WPShaderValueUpdater.cpp b/src/WPShaderValueUpdater.cpp
-index 4a1025e..3920e02 100644
+index 4a1025e..4dbbb17 100644
 --- a/src/WPShaderValueUpdater.cpp
 +++ b/src/WPShaderValueUpdater.cpp
-@@ -235,6 +235,16 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* pNode, sprite_map_t& sprite
+@@ -145,7 +145,7 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* pNode, sprite_map_t& sprite
+         if (hasNodeData && cam_name != "effect") {
+             const auto& nodeData = m_nodeDataMap.at(pNode);
+             if (m_parallax.enable) {
+-                Vector3f nodePos = pNode->Translate();
++                Vector3f nodePos = pNode->LayerTranslate();
+                 Vector2f depth(&nodeData.parallaxDepth[0]);
+                 Vector2f ortho { (float)m_scene->ortho[0], (float)m_scene->ortho[1] };
+                 // flip mouse y axis
+@@ -235,6 +235,22 @@ void WPShaderValueUpdater::UpdateUniforms(SceneNode* pNode, sprite_map_t& sprite
          updateOp(G_LP, lights);
          updateOp(G_LCP, lights_color);
      }
@@ -4052,40 +5459,89 @@ index 4a1025e..3920e02 100644
 +            updateOp("g_UserAlpha", c[3]);
 +        }
 +    }
++    // experimental SceneScript: effect settings driven by scripts
++    if (! m_uniformOverride.empty()) {
++        auto it = m_uniformOverride.find(pNode);
++        if (it != m_uniformOverride.end())
++            for (const auto& [name, value] : it->second) updateOp(name, ShaderValue(value));
++    }
  }
  
  void WPShaderValueUpdater::SetNodeData(void* nodeAddr, const WPShaderValueData& data) {
 diff --git a/src/WPShaderValueUpdater.hpp b/src/WPShaderValueUpdater.hpp
-index 3d5729c..4329001 100644
+index 3d5729c..ee1afd0 100644
 --- a/src/WPShaderValueUpdater.hpp
 +++ b/src/WPShaderValueUpdater.hpp
-@@ -78,6 +78,9 @@ public:
+@@ -78,6 +78,13 @@ public:
      void SetCameraParallax(const WPCameraParallax& value) { m_parallax = value; }
  
      void SetScreenSize(i32 w, i32 h) override { m_screen_size = { (float)w, (float)h }; }
 +    void SetColorOverride(SceneNode* node, const std::array<float, 4>& rgba) override {
 +        m_colorOverride[node] = rgba;
 +    }
++    void SetUniformOverride(SceneNode* node, const std::string& name,
++                            const std::vector<float>& value) override {
++        m_uniformOverride[node][name] = value;
++    }
  
  private:
      Scene*               m_scene;
-@@ -96,5 +99,6 @@ private:
+@@ -96,5 +103,7 @@ private:
  
      Map<void*, WPShaderValueData> m_nodeDataMap;
      Map<void*, WPUniformInfo>     m_nodeUniformInfoMap;
 +    Map<void*, std::array<float, 4>> m_colorOverride;
++    Map<void*, Map<std::string, std::vector<float>>> m_uniformOverride;
  };
  } // namespace wallpaper
 diff --git a/src/WPSoundParser.cpp b/src/WPSoundParser.cpp
-index 0c58466..4495cb5 100644
+index 0c58466..58d8fa3 100644
 --- a/src/WPSoundParser.cpp
 +++ b/src/WPSoundParser.cpp
-@@ -1,3 +1,4 @@
+@@ -1,9 +1,12 @@
 +#include <cstring>
  #include "WPSoundParser.hpp"
  #include "Audio/SoundManager.h"
++#include "Audio/SoundControl.h"
  #include "Fs/VFS.h"
-@@ -36,15 +37,23 @@ public:
+ #include "wpscene/WPSoundObject.h"
+ #include "Utils/Logging.h"
+ 
++#include <algorithm>
+ #include <string>
+ #include <string_view>
+ 
+@@ -12,7 +15,8 @@ using namespace wallpaper;
+ enum class PlaybackMode
+ {
+     Random,
+-    Loop
++    Loop,
++    Single
+ };
+ 
+ static PlaybackMode ToPlaybackMode(std::string_view s) {
+@@ -20,6 +24,8 @@ static PlaybackMode ToPlaybackMode(std::string_view s) {
+         return PlaybackMode::Loop;
+     else if (s == "random")
+         return PlaybackMode::Random;
++    else if (s == "single")
++        return PlaybackMode::Single;
+     return PlaybackMode::Loop;
+ };
+ 
+@@ -28,65 +34,93 @@ public:
+     struct Config {
+         float        maxtime { 10.0f };
+         float        mintime { 0.0f };
+-        float        volume { 1.0f };
+         PlaybackMode mode { PlaybackMode::Loop };
++
++        std::shared_ptr<audio::SoundControl> control;
+     };
+     WPSoundStream(const std::vector<std::string>& paths, fs::VFS& vfs, Config c)
+-        : vfs(vfs), m_config(c), m_soundPaths(paths) {};
++        : m_vfs(vfs.shared_from_this()), m_config(c), m_soundPaths(paths) {};
      virtual ~WPSoundStream() = default;
  
      uint64_t NextPcmData(void* pData, uint32_t frameCount) override {
@@ -4095,6 +5551,12 @@ index 0c58466..4495cb5 100644
 +            return frameCount;
 +        };
 +        if (m_soundPaths.empty()) return silence();
++        auto& ctl = *m_config.control;
++        if (ctl.restart.exchange(false)) {
++            m_curActive.reset();
++            m_nextIndex = 0;
++        }
++        if (! ctl.playing.load()) return silence();
          // first
          if (! m_curActive) {
              Switch();
@@ -4104,27 +5566,100 @@ index 0c58466..4495cb5 100644
          // loop
          uint64_t frameReads = m_curActive->NextPcmData(pData, frameCount);
          if (frameReads == 0) {
++            if (m_config.mode == PlaybackMode::Single && m_nextIndex == 0) {
++                m_curActive.reset();
++                ctl.playing.store(false);
++                ctl.ended.store(true);
++                return silence();
++            }
              Switch();
 +            if (! m_curActive) return silence();
              frameReads = m_curActive->NextPcmData(pData, frameCount);
          }
          // volume
-@@ -59,13 +68,14 @@ public:
+         {
+             float*     pData_float = static_cast<float*>(pData);
+             const auto num         = frameReads * m_desc.channels;
++            const float volume     = ctl.volume.load();
+             for (uint i = 0; i < num; i++, pData_float++) {
+-                (*pData_float) *= m_config.volume;
++                (*pData_float) *= volume;
+             }
+         }
+         return frameReads;
      };
      void PassDesc(const Desc& d) override { m_desc = d; }
      void Switch() {
 +        if (m_soundPaths.empty()) return;
          std::string path = m_soundPaths[LoopIndex()];
          // LOG_INFO("Switch to audio file: %s", path.c_str());
-         m_curActive = audio::CreateSoundStream(vfs.Open("/assets/" + path), m_desc);
+-        m_curActive = audio::CreateSoundStream(vfs.Open("/assets/" + path), m_desc);
++        m_curActive = audio::CreateSoundStream(m_vfs->Open("/assets/" + path), m_desc);
      }
      uint32_t LoopIndex() {
-         m_curIndex++;
+-        m_curIndex++;
 -        if (m_curIndex == m_soundPaths.size()) m_curIndex = 0;
-+        if (m_curIndex >= m_soundPaths.size()) m_curIndex = 0;
-         return m_curIndex;
+-        return m_curIndex;
++        const uint32_t cur = m_nextIndex;
++        m_nextIndex        = (uint32_t)((cur + 1) % m_soundPaths.size());
++        return cur;
      }
  
+ private:
+-    fs::VFS& vfs;
++    // the audio thread opens files, maybe after the scene is gone
++    std::shared_ptr<fs::VFS> m_vfs;
+     Config   m_config;
+     Desc     m_desc;
+-    uint32_t m_curIndex { 0 };
++    uint32_t m_nextIndex { 0 };
+ 
+     const std::vector<std::string> m_soundPaths;
+     std::unique_ptr<SoundStream>   m_curActive;
+ };
+ 
+-void WPSoundParser::Parse(const wpscene::WPSoundObject& obj, fs::VFS& vfs,
+-                          audio::SoundManager& sm) {
++std::shared_ptr<audio::SoundControl>
++WPSoundParser::Parse(const wpscene::WPSoundObject& obj, fs::VFS& vfs, audio::SoundManager& sm) {
++    auto control = std::make_shared<audio::SoundControl>();
++    control->volume.store(std::clamp(obj.volume, 0.0f, 1.0f));
++    control->playing.store(! obj.startsilent);
+     WPSoundStream::Config config { .maxtime = obj.maxtime,
+                                    .mintime = obj.mintime,
+-                                   .volume  = obj.volume > 1.0f ? 1.0f : obj.volume,
+-                                   .mode    = ToPlaybackMode(obj.playbackmode) };
++                                   .mode    = ToPlaybackMode(obj.playbackmode),
++                                   .control = control };
+ 
+     auto ss = std::make_unique<WPSoundStream>(obj.sound, vfs, config);
+     // auto ss_raw = ss.get();
+     sm.MountStream(std::move(ss));
++    return control;
+ }
+diff --git a/src/WPSoundParser.hpp b/src/WPSoundParser.hpp
+index a7c0417..7ed5f78 100644
+--- a/src/WPSoundParser.hpp
++++ b/src/WPSoundParser.hpp
+@@ -1,13 +1,15 @@
+ #pragma once
++#include <memory>
+ 
+ namespace wallpaper 
+ {
+ 
+-namespace audio { class SoundManager; }
++namespace audio { class SoundManager; struct SoundControl; }
+ namespace fs { class VFS; }
+ namespace wpscene { class WPSoundObject; }
+ class WPSoundParser {
+ public:
+-	static void Parse(const wpscene::WPSoundObject&, fs::VFS&, audio::SoundManager&);
++	// the control lets scripts start and stop the sound
++	static std::shared_ptr<audio::SoundControl> Parse(const wpscene::WPSoundObject&, fs::VFS&, audio::SoundManager&);
+ };
+ }
+\ No newline at end of file
 diff --git a/src/WPTexImageParser.cpp b/src/WPTexImageParser.cpp
 index ec396e4..1d26b04 100644
 --- a/src/WPTexImageParser.cpp
@@ -4293,6 +5828,28 @@ index 74808a2..975b1cc 100644
          material.FromJson(jMat);
      } else {
          LOG_ERROR("particle object no material");
+diff --git a/src/wpscene/WPSoundObject.h b/src/wpscene/WPSoundObject.h
+index ae1728d..e9b8fe9 100644
+--- a/src/wpscene/WPSoundObject.h
++++ b/src/wpscene/WPSoundObject.h
+@@ -21,6 +21,8 @@ struct WPSoundObject {
+     float                    mintime { 0.0f };
+     float                    volume { 1.0f };
+     bool                     visible { true };
++    bool                     startsilent { false }; // waits for a script to call play()
++    int32_t                  id { -1 };
+     std::string              name;
+     std::vector<std::string> sound;
+ 
+@@ -30,6 +32,8 @@ struct WPSoundObject {
+         GET_JSON_NAME_VALUE_NOWARN(json, "mintime", mintime);
+         GET_JSON_NAME_VALUE_NOWARN(json, "maxtime", maxtime);
+         GET_JSON_NAME_VALUE_NOWARN(json, "visible", visible);
++        GET_JSON_NAME_VALUE_NOWARN(json, "startsilent", startsilent);
++        GET_JSON_NAME_VALUE_NOWARN(json, "id", id);
+         GET_JSON_NAME_VALUE_NOWARN(json, "name", name);
+         if (! json.contains("sound") || ! json.at("sound").is_array()) {
+             return false;
 diff --git a/standalone_view/qmlviewer.cpp b/standalone_view/qmlviewer.cpp
 index efb9b55..0eaa001 100644
 --- a/standalone_view/qmlviewer.cpp

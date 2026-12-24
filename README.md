@@ -42,13 +42,19 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
 - **User properties.** The values and conditions in `project.json` are applied to the scene, with
   the user's own values on top (see [Per-wallpaper settings](#per-wallpaper-settings)).
 - **Text layers.** Text is drawn with Qt, using the scene's font, size and alignment, and can be
-  updated by scripts.
+  updated by scripts. A text is anchored at the edge it is aligned to.
+- **Aligned layers** keep their aligned edge in place when they are scaled or rotated.
+- **Layers with effects** follow their parent, their animation and their script. Position animations
+  marked as relative are added to the saved position.
 - **Newer formats:** textures in TEXB0004, puppet models in MDLV0023 (including the
   `0x0181000E` vertex layout) and new MDLA animation headers. There is also a guard against
   endless loops on unknown data.
 - **Faster load for large scenes.** The staging buffer now grows geometrically, so a heavy
   particle scene compiles its render graph in 19 s instead of more than 150 s.
 - **Sound.** A missing or empty sound stream now plays silence instead of crashing.
+- **Crashes when wallpapers are switched.** A shared texture handle was closed twice, which could close
+  a file of another thread; sounds could read files of a scene that was already gone; and a scene
+  that was removed right after it was created took the process down.
 - **Non-standard scene sizes** (for example 21:9 scenes on a 16:9 screen). *Crop/fill*, which
   is how Wallpaper Engine itself shows scenes, is now the default display mode. In *fit* mode the
   final pass draws only the scene rectangle, so the bars stay clean black instead of showing
@@ -65,6 +71,12 @@ experimental SceneScript runtime, so wallpapers can react to the mouse, show clo
   - `engine` (frametime, runtime, timers, user properties);
   - `input.cursorWorldPosition`, `shared`, `localStorage` and `createScriptProperties`.
 - Scripts can change a layer's origin, angles, scale, visibility, color, alpha and text.
+- Scripts can also drive effect settings, switch effects on and off, change particle overrides
+  (count, rate, color, alpha, size, lifetime, speed) and set the camera zoom and clear color. This is
+  what day/night cycles are usually made of.
+- Sound layers can be started, stopped and paused by scripts. Sounds marked "start silent" wait for
+  their script.
+- Children of a hidden group are hidden with it.
 - Audio buffers are a silent stub, so the API exists but sound reactivity does not work.
 
 ### Per-wallpaper settings
@@ -164,6 +176,7 @@ The viewer reads these debug environment variables:
 | Variable | Effect |
 | --- | --- |
 | `WE_SCRIPTS=1` | Turn on scripts |
+| `WE_TIME_OF_DAY=21.5` | Time of day (hours) that scripts see, to test day/night cycles |
 | `WE_SHOT=file.png` | Save a screenshot after `WE_SHOT_MS` |
 | `WE_DEBUG_ONLY=id,id` / `WE_DEBUG_HIDE=id,id` | Draw only, or hide, these layers |
 | `WE_EXIT_AFTER_PARSE=1` | Exit right after the scene is parsed |
@@ -181,8 +194,9 @@ The viewer reads these debug environment variables:
 - A few puppet models use animation data that is not understood yet, so they stay static.
 - There is no bloom, real HDR output, shadow maps or audio reactivity.
 - Video wallpapers behave as in upstream.
-- Scripts attached to the scene's general settings (for example a scripted clear color) do not run.
-- Media integration (track title, cover art) is not available to scenes or web pages.
+- Camera shake is not supported.
+- Media integration (track title, cover art) is not available to scenes or web pages. Scene scripts are
+  told that nothing is playing, so "now playing" widgets stay hidden.
 
 ## Credits and license
 
